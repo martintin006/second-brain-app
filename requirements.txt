@@ -1,0 +1,16 @@
+# Dipendenze core già usate da second-brain-app (il modulo Heartbeat non richiede nuove dipendenze)
+requests>=2.31.0
+python-dotenv>=1.0.0
+python-docx>=1.1.0
+google-auth>=2.29.0
+google-api-python-client>=2.125.0
+pypdf>=4.2.0
+fpdf2>=2.7.8
+beautifulsoup4>=4.12.3
+ddgs>=6.0.0
+
+# Modulo Garmin Connect (Priorità 2)
+# Nota Termux ARM64: garminconnect >= 0.3.x richiede curl_cffi per il login iniziale Cloudflare.
+# Percorso consigliato: eseguire garmin_auth_setup.py su PC Windows e copiare garmin_tokens/ via scp,
+# oppure compilare curl_cffi su Termux (vedi DEPLOY_HONOR90.md).
+garminconnect>=0.3.0
