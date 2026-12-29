@@ -1,5 +1,7 @@
 import io
 import json
+import os
+import subprocess
 import sys
 import threading
 import time
@@ -736,6 +738,89 @@ def handle_callback_query(cb: dict) -> None:
             "link_preview_options": {"is_disabled": True},
         })
 
+def handle_aggiorna_command(chat_id: int, thread_id: int | None, sender_id: int) -> None:
+    if sender_id != ALLOWED_USER_ID:
+        return
+
+    app_dir = Path(__file__).resolve().parent
+    repo_dir = Path(
+        os.environ.get("REPO_DIR", str(Path.home() / "storage" / "shared" / "SecondBrain"))
+    ).resolve()
+
+    send_message(chat_id, "🔄 Aggiornamento codice da GitHub in corso...", thread_id=thread_id)
+
+    # 1. Scarica gli ultimi commit dal ramo main
+    try:
+        pull_res = subprocess.run(
+            ["git", "-C", str(app_dir), "pull", "--ff-only"],
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+    except Exception as exc:
+        send_message(chat_id, f"❌ Errore esecuzione git pull: {exc}", thread_id=thread_id)
+        return
+
+    pull_out = (pull_res.stdout or pull_res.stderr or "").strip()
+    if pull_res.returncode != 0:
+        send_message(
+            chat_id,
+            f"❌ Errore durante git pull:\n{pull_out[:1500]}",
+            thread_id=thread_id,
+        )
+        return
+
+    # 2. Verifica sintassi Python prima di riavviare (evita crash loop)
+    py_files = [str(p) for p in app_dir.glob("*.py")] + [
+        str(p) for p in (app_dir / "brain").glob("*.py")
+    ]
+    if py_files:
+        compile_res = subprocess.run(
+            [sys.executable, "-m", "py_compile", *py_files],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if compile_res.returncode != 0:
+            err_msg = (compile_res.stderr or compile_res.stdout or "").strip()
+            send_message(
+                chat_id,
+                f"❌ Riavvio annullato (errore di sintassi):\n{err_msg[:1500]}",
+                thread_id=thread_id,
+            )
+            return
+
+    # 3. Allinea SYSTEM_PROMPT.md nella memoria condivisa Syncthing/Obsidian
+    src_prompt = app_dir / "SYSTEM_PROMPT.md"
+    dst_prompt = repo_dir / "SYSTEM_PROMPT.md"
+    prompt_status = "SYSTEM_PROMPT.md: già allineato"
+    if src_prompt.exists():
+        src_bytes = src_prompt.read_bytes()
+        dst_bytes = dst_prompt.read_bytes() if dst_prompt.exists() else b""
+        if src_bytes != dst_bytes:
+            dst_prompt.write_bytes(src_bytes)
+            prompt_status = "SYSTEM_PROMPT.md: aggiornato"
+
+    req_note = ""
+    if "requirements.txt" in pull_out:
+        req_note = "\n⚠️ requirements.txt modificato: esegui pip install via SSH se hai aggiunto librerie."
+
+    # 4. Riavvia local_worker.py e bot.py tramite i watchdog di start-second-brain.sh
+    subprocess.run(["pkill", "-f", "[p]ython.*local_worker.py"], check=False)
+
+    summary = (
+        "✅ Aggiornamento completato\n\n"
+        f"• Git: {pull_out[:800]}\n"
+        f"• {prompt_status}"
+        f"{req_note}\n\n"
+        "♻️ Riavvio di bot.py e local_worker.py in corso (torno online tra ~5 secondi, Qwen 3.5 9B resta in RAM)."
+    )
+    send_message(chat_id, summary, thread_id=thread_id)
+
+    logger.info("Riavvio programmato tramite comando /aggiorna.")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
 
 def main() -> None:
     enforce_config_permissions()
@@ -921,6 +1006,10 @@ def main() -> None:
                 if user_text.startswith("/clear"):
                     TOPIC_HISTORY.pop((chat_id, thread_id), None)
                     send_message(chat_id, "🧹 Memoria breve di questo canale azzerata.", thread_id=thread_id)
+                    continue
+                    
+                if user_text.startswith("/aggiorna"):
+                    handle_aggiorna_command(chat_id, thread_id, sender_id)
                     continue
 
                 if user_text.startswith("/undo"):
