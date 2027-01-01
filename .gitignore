@@ -25,3 +25,7 @@ ai_mode.json
 Thumbs.db
 .vscode/
 .idea/
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
