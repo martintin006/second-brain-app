@@ -1,7 +1,10 @@
 import hashlib
 import logging
+import math
 import os
+import re
 import sqlite3
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -50,8 +53,9 @@ def init_vault_db():
             title,
             tags,
             content,
-            updated_at UNINDEXED
-        ) tokenizer='unicode61'
+            updated_at UNINDEXED,
+            tokenize='unicode61'
+        )
         """
         cursor.execute(create_table_sql)
 
@@ -271,15 +275,20 @@ def query_vault(search_term: str, limit: int = 10):
         conn = sqlite3.connect(VAULT_DB_PATH)
         cursor = conn.cursor()
 
-        # Use MATCH with bm25 ranking
+        fts_expr = search_term.strip()
+        # Allow safe prefix matching for bare single-token queries (e.g. "Perch" -> "Perch*")
+        if fts_expr and re.fullmatch(r"\w+", fts_expr, flags=re.UNICODE):
+            fts_expr = f"{fts_expr}*"
+
+        # Use MATCH with bm25 ranking (column 3 = content)
         select_sql = """
-        SELECT file_path, title, tags, snippet(vault_fts, 0, '<b>', '</b>', '...', 20) as content_snippet
+        SELECT file_path, title, tags, snippet(vault_fts, 3, '<b>', '</b>', '...', 20) as content_snippet
         FROM vault_fts
         WHERE vault_fts MATCH ?
         ORDER BY bm25(vault_fts)
         LIMIT ?
         """
-        cursor.execute(select_sql, (search_term, limit))
+        cursor.execute(select_sql, (fts_expr, limit))
         results = cursor.fetchall()
 
         # Convert to list of dictionaries
@@ -317,7 +326,7 @@ def _parse_frontmatter(text: str) -> tuple[dict, str]:
     """
     try:
         if not isinstance(text, str):
-            return {}, text
+            return {}, ""
 
         lines = text.splitlines()
         if not lines or lines[0].strip() != "---":
@@ -447,10 +456,10 @@ def _lookup_original_path(key: str, root: Path) -> str:
         conn = sqlite3.connect(VAULT_DB_PATH)
         try:
             cursor = conn.cursor()
-            cursor.execute("SELECT file_path FROM vault_fts WHERE file_path = ?", (key,))
-            row = cursor.fetchone()
-            if row and row[0]:
-                return str(row[0])
+            cursor.execute("SELECT file_path FROM vault_fts")
+            for (stored_path,) in cursor.fetchall():
+                if _normalize_key(stored_path) == key:
+                    return str(stored_path)
         finally:
             conn.close()
     except Exception as exc:
@@ -477,7 +486,9 @@ def index_vault(vault_dir=None, force: bool = False) -> dict:
         return stats
 
     disk_files = list(iter_markdown_files(root))
-    disk_keys = {_normalize_key(str(p.relative_to(root))) for p in disk_files}
+    disk_keys = {_normalize_key(str(p)) for p in disk_files} | {
+        _normalize_key(str(p.relative_to(root))) for p in disk_files
+    }
 
     # --- Remove documents whose file disappeared from disk -----------------
     stored_keys = []
@@ -539,6 +550,294 @@ def index_vault(vault_dir=None, force: bool = False) -> dict:
     stats["removed"] = len(removed_ok)
     stats["total"] = len(disk_files)
     return stats
+
+
+_TOKEN_RE = re.compile(r"\w+", flags=re.UNICODE)
+_STOPWORDS = frozenset({
+    "a", "an", "the", "and", "or", "of", "to", "in", "for", "on", "with", "at", "by", "from",
+    "is", "are", "was", "were", "be", "been", "this", "that", "it", "as", "not",
+    "il", "lo", "la", "i", "gli", "le", "un", "uno", "una", "di", "da", "in", "con", "su",
+    "per", "tra", "fra", "e", "o", "ma", "se", "che", "non", "del", "della", "dei", "delle",
+    "al", "alla", "ai", "alle", "nel", "nella", "nei", "nelle", "sul", "sulla", "piu", "come",
+})
+
+
+def _tokenize(text: str) -> list[str]:
+    """Tokenize text into lowercase alphanumeric terms, dropping 1-char tokens and stopwords."""
+    if not text:
+        return []
+    return [
+        tok for tok in _TOKEN_RE.findall(text.lower())
+        if len(tok) >= 2 and tok not in _STOPWORDS
+    ]
+
+
+def _compute_tfidf_vectors(docs_tokens: list[list[str]]) -> tuple[list[dict[str, float]], dict[str, float]]:
+    """Compute smoothed IDF dictionary and L2-normalized TF-IDF vectors for ``docs_tokens``."""
+    n_docs = len(docs_tokens)
+    if n_docs == 0:
+        return [], {}
+    df: Counter[str] = Counter()
+    for tokens in docs_tokens:
+        for term in set(tokens):
+            df[term] += 1
+    idf: dict[str, float] = {
+        term: math.log((1.0 + n_docs) / (1.0 + count)) + 1.0
+        for term, count in df.items()
+    }
+    vectors: list[dict[str, float]] = []
+    for tokens in docs_tokens:
+        if not tokens:
+            vectors.append({})
+            continue
+        tf = Counter(tokens)
+        total = float(len(tokens))
+        vec = {term: (count / total) * idf[term] for term, count in tf.items()}
+        norm = math.sqrt(sum(v * v for v in vec.values()))
+        if norm > 0.0:
+            vec = {term: val / norm for term, val in vec.items()}
+        vectors.append(vec)
+    return vectors, idf
+
+
+def _cosine_sparse(a: dict[str, float], b: dict[str, float]) -> float:
+    """Cosine similarity between two L2-normalized sparse vectors."""
+    if not a or not b:
+        return 0.0
+    if len(a) > len(b):
+        a, b = b, a
+    return sum(val * b[term] for term, val in a.items() if term in b)
+
+
+def compute_tfidf_similarity(text_a: str, text_b: str) -> float:
+    """Return TF cosine similarity in [0, 1] between two texts (zero external dependencies)."""
+    ta, tb = _tokenize(text_a), _tokenize(text_b)
+    if not ta or not tb:
+        return 0.0
+    ca, cb = Counter(ta), Counter(tb)
+    na = math.sqrt(sum(v * v for v in ca.values()))
+    nb = math.sqrt(sum(v * v for v in cb.values()))
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    dot = sum(ca[t] * cb[t] for t in ca if t in cb)
+    return round(dot / (na * nb), 6)
+
+
+def _build_snippet(content: str, query_tokens: list[str], max_chars: int = 240) -> str:
+    """Extract the most relevant snippet line(s) matching ``query_tokens``."""
+    lines = [ln.strip() for ln in (content or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    if query_tokens:
+        best_idx = 0
+        best_hits = -1
+        for idx, line in enumerate(lines):
+            low = line.lower()
+            hits = sum(1 for tok in query_tokens if tok in low)
+            if hits > best_hits:
+                best_hits = hits
+                best_idx = idx
+        if best_hits > 0:
+            snippet = lines[best_idx]
+            if len(snippet) < max_chars and best_idx + 1 < len(lines):
+                snippet = f"{snippet} {lines[best_idx + 1]}"
+            return snippet[:max_chars]
+    return " ".join(lines)[:max_chars]
+
+
+def _build_safe_fts_query(query: str) -> str:
+    tokens = [t for t in _TOKEN_RE.findall(query or "") if len(t) >= 2]
+    if not tokens:
+        tokens = [t for t in _TOKEN_RE.findall(query or "") if t]
+    if not tokens:
+        return ""
+    return " OR ".join(f'"{t}"*' for t in tokens[:12])
+
+
+def search_vault(query: str, top_k: int = 5, bm25_weight: float = 0.5) -> list[dict]:
+    """
+    Hybrid local search combining SQLite FTS5 BM25 ranking with lightweight
+    TF-IDF cosine similarity.
+
+    Returns up to ``top_k`` dictionaries containing ``file_path``, ``title``,
+    ``tags``, ``snippet``, ``score``, ``bm25_score``, ``tfidf_score``, and
+    ``updated_at``.
+    """
+    if not query or not query.strip():
+        return []
+    limit = max(1, int(top_k))
+    init_vault_db()
+
+    bm25_raw: dict[str, float] = {}
+    docs: list[dict] = []
+    conn = sqlite3.connect(VAULT_DB_PATH)
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT file_path, title, tags, content, updated_at FROM vault_fts")
+        for row in cursor.fetchall():
+            docs.append({
+                "file_path": row[0],
+                "title": row[1],
+                "tags": row[2],
+                "content": row[3],
+                "updated_at": row[4],
+            })
+
+        fts_expr = _build_safe_fts_query(query)
+        if fts_expr:
+            try:
+                cursor.execute(
+                    """
+                    SELECT file_path, bm25(vault_fts) AS rank_score
+                    FROM vault_fts
+                    WHERE vault_fts MATCH ?
+                    ORDER BY rank_score
+                    LIMIT ?
+                    """,
+                    (fts_expr, max(limit * 5, 50)),
+                )
+                for fpath, score in cursor.fetchall():
+                    bm25_raw[str(fpath)] = float(score)
+            except sqlite3.OperationalError:
+                bm25_raw = {}
+    finally:
+        conn.close()
+
+    if not docs:
+        return []
+
+    # Normalize BM25 (SQLite bm25() is lower/more negative for better matches)
+    bm25_norm: dict[str, float] = {}
+    if bm25_raw:
+        pos = {k: max(0.0, -v) for k, v in bm25_raw.items()}
+        max_pos = max(pos.values()) if pos else 0.0
+        if max_pos > 0.0:
+            bm25_norm = {k: v / max_pos for k, v in pos.items()}
+        else:
+            bm25_norm = {k: 1.0 for k in pos}
+
+    # Build TF-IDF vectors over corpus + query
+    docs_tokens = [
+        _tokenize(f"{d['title']} {d['tags']} {d['content']}")
+        for d in docs
+    ]
+    q_tokens = _tokenize(query)
+    vectors, idf = _compute_tfidf_vectors(docs_tokens)
+
+    q_vec: dict[str, float] = {}
+    if q_tokens:
+        q_tf = Counter(q_tokens)
+        q_total = float(len(q_tokens))
+        raw_q = {t: (c / q_total) * idf.get(t, 1.0) for t, c in q_tf.items()}
+        q_norm = math.sqrt(sum(v * v for v in raw_q.values()))
+        if q_norm > 0.0:
+            q_vec = {t: v / q_norm for t, v in raw_q.items()}
+
+    w_bm25 = max(0.0, min(1.0, float(bm25_weight)))
+    w_tfidf = 1.0 - w_bm25
+
+    ranked: list[dict] = []
+    for doc, d_vec in zip(docs, vectors):
+        fpath = str(doc["file_path"])
+        b_score = bm25_norm.get(fpath, 0.0)
+        t_score = _cosine_sparse(q_vec, d_vec) if q_vec else 0.0
+        combined = w_bm25 * b_score + w_tfidf * t_score
+        if combined <= 0.0:
+            continue
+        ranked.append({
+            "file_path": fpath,
+            "title": doc["title"],
+            "tags": doc["tags"],
+            "snippet": _build_snippet(doc["content"], q_tokens),
+            "bm25_score": round(b_score, 4),
+            "tfidf_score": round(t_score, 4),
+            "score": round(combined, 4),
+            "updated_at": doc["updated_at"],
+        })
+
+    ranked.sort(key=lambda r: r["score"], reverse=True)
+    return ranked[:limit]
+
+
+def find_similar_notes(
+    text: str,
+    top_k: int = 3,
+    exclude_path: "str | Path | None" = None,
+    min_similarity: float = 0.0,
+) -> list[dict]:
+    """
+    Find notes in ``vault_index.db`` most similar to ``text`` using corpus TF-IDF
+    cosine similarity. Used by contradiction auditing and inbox deduplication.
+    """
+    if not text or not text.strip():
+        return []
+    init_vault_db()
+    excl_key = _normalize_key(str(exclude_path)) if exclude_path else None
+    excl_name = Path(str(exclude_path)).name.lower() if exclude_path else None
+
+    docs: list[dict] = []
+    conn = sqlite3.connect(VAULT_DB_PATH)
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT file_path, title, tags, content, updated_at FROM vault_fts")
+        for row in cursor.fetchall():
+            fpath = str(row[0])
+            norm = _normalize_key(fpath)
+            if excl_key and (norm == excl_key or norm.endswith("/" + excl_key)):
+                continue
+            if excl_name and Path(fpath).resolve() == Path(str(exclude_path)).resolve():
+                continue
+            docs.append({
+                "file_path": fpath,
+                "title": row[1],
+                "tags": row[2],
+                "content": row[3],
+                "updated_at": row[4],
+            })
+    finally:
+        conn.close()
+
+    if not docs:
+        return []
+
+    q_tokens = _tokenize(text)
+    if not q_tokens:
+        return []
+
+    corpus_tokens = [_tokenize(f"{d['title']} {d['tags']} {d['content']}") for d in docs] + [q_tokens]
+    vectors, _ = _compute_tfidf_vectors(corpus_tokens)
+    q_vec = vectors[-1]
+
+    results: list[dict] = []
+    for doc, d_vec in zip(docs, vectors[:-1]):
+        sim = _cosine_sparse(q_vec, d_vec)
+        if sim >= min_similarity and sim > 0.0:
+            results.append({
+                "file_path": doc["file_path"],
+                "title": doc["title"],
+                "tags": doc["tags"],
+                "content": doc["content"],
+                "updated_at": doc["updated_at"],
+                "similarity": round(sim, 4),
+            })
+
+    results.sort(key=lambda r: r["similarity"], reverse=True)
+    return results[: max(1, int(top_k))]
+
+
+def search_vault_tool(query: str, top_k: int = 5) -> str:
+    """Callable tool wrapper around search_vault returning formatted text snippets."""
+    results = search_vault(query, top_k=top_k)
+    if not results:
+        return f"Nessun risultato trovato nel vault per '{query}'."
+    lines = [f"Risultati ricerca vault (BM25 + TF-IDF) per '{query}':"]
+    for item in results:
+        tags_part = f" [{item['tags']}]" if item.get("tags") else ""
+        lines.append(
+            f"- {item['title']} ({item['file_path']}){tags_part} "
+            f"[score {item['score']:.3f}]: {item['snippet']}"
+        )
+    return "\n".join(lines)
 
 
 def main() -> int:

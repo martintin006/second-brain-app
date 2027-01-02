@@ -28,7 +28,7 @@ from brain.local_media import (  # noqa: E402
     load_image_tuples_from_paths,
 )
 from brain.memory_tools import exec_delete_file  # noqa: E402
-from brain.queue_tools import claim_next_task, complete_task  # noqa: E402
+from brain.queue_tools import claim_next_task, complete_task, record_subtask_output  # noqa: E402
 from brain.registry import (  # noqa: E402
     CAL_TOOL_NAMES,
     CODE_TOOL_NAMES,
@@ -117,12 +117,67 @@ def execute_autonomous_tool(tool_name: str, args: dict, turn_state: dict) -> str
         if tool_name == "update_event":
             return str(exec_update_event(**args))
 
+        if tool_name == "write_file" and args.get("file_path") and "content" in args:
+            # Synthesize [[WikiLinks]] before committing to Git
+            linked_targets: list[str] = []
+            try:
+                import linker
+                lookup_map, title_to_path = linker.scan_vault_titles(REPO_DIR)
+                rel_p = Path(str(args["file_path"]))
+                cur_title = linker._extract_title(rel_p, str(args["content"]))
+                linked_content, linked_set = linker.autolink_text(
+                    str(args["content"]),
+                    lookup_map,
+                    current_title=cur_title,
+                )
+                args = dict(args)
+                args["content"] = linked_content
+                linked_targets = sorted(linked_set)
+            except Exception as link_exc:
+                logger.debug(f"Auto-link pre-write saltato: {type(link_exc).__name__}")
+
+            fn = TOOL_MAP.get(tool_name)
+            if not fn:
+                return f"Errore: tool '{tool_name}' non esistente."
+            res = str(fn(**args))
+            if turn_state.get("external_data_read"):
+                mark_note_tainted(str(args["file_path"]))
+
+            # Update frontmatter (date/tags/topic), backlinks (related:) & check contradictions
+            try:
+                import auto_tagger
+                note_abs = (REPO_DIR / str(args["file_path"]).strip().lstrip("/\\")).resolve()
+                if note_abs.exists():
+                    auto_tagger.normalize_note_frontmatter(note_abs, REPO_DIR, write=True)
+            except Exception as tag_exc:
+                logger.debug(f"Auto-tagger post-write saltato: {type(tag_exc).__name__}")
+
+            try:
+                import linker
+                note_abs = (REPO_DIR / str(args["file_path"]).strip().lstrip("/\\")).resolve()
+                if note_abs.exists():
+                    linker.synthesize_links_for_note(note_abs, REPO_DIR, write=True)
+            except Exception as bl_exc:
+                logger.debug(f"Backlink update saltato: {type(bl_exc).__name__}")
+
+            try:
+                import auditor
+                conflicts = auditor.check_contradictions(
+                    REPO_DIR / str(args["file_path"]).strip().lstrip("/\\"),
+                    content=str(args["content"]),
+                    top_k=3,
+                )
+                if conflicts:
+                    notes_warn = "; ".join(c["summary"] for c in conflicts[:3])
+                    res += f"\n[AUDIT CONTRADDIZIONI]: {notes_warn}"
+            except Exception as aud_exc:
+                logger.debug(f"Audit contraddizioni saltato: {type(aud_exc).__name__}")
+            return res
+
         fn = TOOL_MAP.get(tool_name)
         if not fn:
             return f"Errore: tool '{tool_name}' non esistente."
         res = str(fn(**args))
-        if tool_name == "write_file" and turn_state.get("external_data_read") and args.get("file_path"):
-            mark_note_tainted(str(args["file_path"]))
         return res
     except Exception as e:
         logger.error(f"Errore tool '{tool_name}': {type(e).__name__}")
@@ -135,7 +190,7 @@ def build_worker_system_prompt() -> str:
     if len(index_md) > 2500:
         index_md = index_md[:2500] + "\n[... usa read_file('INDEX.md') per l'indice completo ...]"
     now_str = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M (%A, %Z)")
-    return (
+    base_prompt = (
         f"Sei l'agente AI locale autonomo del Secondo Cervello. Data/ora: {now_str}.\n"
         f"Regole operative:\n"
         f"1. Lavora in completa autonomia senza chiedere conferme: usa subito i tool necessari fino a completare il compito.\n"
@@ -144,17 +199,60 @@ def build_worker_system_prompt() -> str:
         f"4. Output finale su Telegram: scrivi in italiano chiaro in testo semplice (evita tabelle o Markdown superfluo) elencando azioni svolte e file toccati.\n\n"
         f"Mappa radice (INDEX.md):\n{index_md}"
     )
+    try:
+        from user_rules import inject_user_rules
+        base_prompt = inject_user_rules(base_prompt, repo_dir=REPO_DIR)
+    except Exception:
+        pass
+    return base_prompt
+
+
+def _distill_user_rule_task(task: dict) -> tuple[bool, str]:
+    """Distill a queued user correction into USER_RULES.md."""
+    try:
+        from user_rules import apply_user_rule
+
+        def _llm_distill(prompt: str) -> str:
+            resp = call_local_chat_completions(
+                messages=[{"role": "user", "content": prompt}],
+                tools=None,
+                max_tokens=160,
+                timeout=120,
+            )
+            msg = (resp.get("choices") or [{}])[0].get("message") or {}
+            return (msg.get("content") or "").strip()
+
+        res = apply_user_rule(
+            correction_text=task.get("instructions", ""),
+            llm_fn=_llm_distill if is_llama_ready(timeout=1.5) else None,
+        )
+        added = res.get("added")
+        if added:
+            logger.info(f"USER_RULES.md aggiornato: {added} (rimosse={len(res.get('removed', []))})")
+        return True, "SILENZIO"
+    except Exception as exc:
+        logger.warning(f"Errore aggiornamento USER_RULES.md: {type(exc).__name__}")
+        return False, f"Errore distillazione regola utente: {exc}"
 
 
 def run_single_task(task: dict) -> tuple[bool, str]:
+    if (task.get("tool_groups") or "").strip().lower() == "user_rule":
+        return _distill_user_rule_task(task)
+
     system_prompt = build_worker_system_prompt()
     task_tools = select_tools_for_task(task)
     user_prompt = (
         f"COMPITO ASSEGNATO [#{task['id']}]: {task['title']}\n\n"
-        f"ISTRUZIONI DETTAGLIATE:\n{task['instructions']}\n"
+        f"ISTRUZIONI DETTAGLIATE:\n{task.get('subtask_prompt') or task['instructions']}\n"
     )
     if task.get("context_files"):
         user_prompt += f"\nFILE / CARTELLE DI RIFERIMENTO SUGGERITI:\n{task['context_files']}\n"
+
+    try:
+        from skill_manager import inject_matching_skills
+        system_prompt = inject_matching_skills(system_prompt, user_prompt)
+    except Exception:
+        pass
 
     image_paths = extract_attachment_image_paths(
         f"{task.get('context_files', '')}\n{task.get('instructions', '')}"
@@ -200,6 +298,19 @@ def run_single_task(task: dict) -> tuple[bool, str]:
 
         if not tool_calls:
             final_text = (msg.get("content") or "").strip() or "Compito completato."
+            # Self-improving skill library: persist reusable playbooks from multi-tool trajectories
+            if len(actions_log) >= 2:
+                try:
+                    from skill_manager import save_skill_from_trajectory
+                    saved_skill = save_skill_from_trajectory(
+                        title=task.get("title", "Workflow"),
+                        actions_log=actions_log,
+                        outcome_summary=final_text,
+                    )
+                    if saved_skill:
+                        logger.info(f"Nuova skill salvata: {saved_skill.name}")
+                except Exception as sk_exc:
+                    logger.debug(f"Salvataggio skill saltato: {type(sk_exc).__name__}")
             if actions_log:
                 tools_summary = "\n".join(f"• {a}" for a in actions_log[-15:])
                 return True, f"{final_text}\n\n🔧 Azioni eseguite ({len(actions_log)}):\n{tools_summary}"
@@ -255,7 +366,23 @@ def execute_and_notify_task(task: dict, send_fn=send_message) -> tuple[bool, boo
         ok, report = run_single_task(task)
         elapsed_min = (time.time() - t0) / 60.0
         status = "done" if ok else "error"
-        remaining = complete_task(task["id"], status, report)
+        parent_id = task.get("parent_id")
+        if parent_id:
+            record_subtask_output(task["id"], report)
+        remaining = complete_task(task["id"], status, report, output=report)
+        if parent_id:
+            try:
+                from orchestrator import maybe_merge_completed_siblings
+                merged_summary = maybe_merge_completed_siblings(parent_id)
+                if merged_summary:
+                    send_fn(
+                        WORKER_CHAT_ID,
+                        f"✅ Batch map-reduce completato [{parent_id}]\n\n{merged_summary}",
+                        thread_id=WORKER_THREAD_ID,
+                    )
+                    notified = True
+            except Exception as mr_exc:
+                logger.warning(f"Errore merge map-reduce {parent_id}: {type(mr_exc).__name__}")
         if notify_on_complete:
             header = "✅ Compito completato" if ok else "⚠️ Compito terminato con avviso"
             send_fn(

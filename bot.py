@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -75,7 +76,7 @@ from brain.memory_tools import (  # noqa: E402
     save_attachment_to_repo,
     write_file,
 )
-from brain.queue_tools import check_local_queue, clear_pending_tasks, enqueue_local_task  # noqa: E402
+from brain.queue_tools import check_local_queue, clear_pending_tasks, enqueue_local_task, enqueue_system_task  # noqa: E402
 from brain.registry import ALL_TOOLS, TOOL_MAP  # noqa: E402
 from brain.schemas import build_gemini_tools, build_openai_tools  # noqa: E402
 from brain.security import (  # noqa: E402
@@ -380,7 +381,7 @@ def build_system_instruction(topic_name: str) -> str:
     index_md = idx_path.read_text(encoding="utf-8") if idx_path.exists() else "(INDEX.md non ancora creato)"
     now_str = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M (%A, %Z)")
     mode_banner = "MODALITÀ SIMULAZIONE (DRY-RUN ATTIVO)" if DRY_RUN else "PRODUZIONE"
-    return (
+    base_instruction = (
         f"{sys_prompt}\n\n"
         f"---\n"
         f"# Contesto Operativo Attuale\n"
@@ -391,6 +392,12 @@ def build_system_instruction(topic_name: str) -> str:
         f"# Mappa Attuale del Repository (INDEX.md)\n"
         f"{index_md}"
     )
+    try:
+        from user_rules import inject_user_rules
+        base_instruction = inject_user_rules(base_instruction, repo_dir=REPO_DIR)
+    except Exception:
+        pass
+    return base_instruction
 
 
 def _build_local_user_content(user_text: str, media_ctx: dict) -> tuple[str | list[dict], str]:
@@ -444,14 +451,29 @@ def run_local_agent_turn(
 
     topic_name = get_topic_name(chat_id, thread_id)
     system_prompt = build_compact_local_system_prompt(topic_name)
+    try:
+        from skill_manager import inject_matching_skills
+        system_prompt = inject_matching_skills(system_prompt, user_text)
+    except Exception:
+        pass
     user_content, media_note = _build_local_user_content(user_text, media_ctx or {})
     if not user_content:
         if media_note:
             return media_note
         return "Inviami un testo o un allegato supportato per la modalità locale."
 
+    history_entries = get_topic_history(chat_id, thread_id)
+    try:
+        from compactor import compact_history
+        compacted, was_compacted = compact_history(history_entries, threshold_tokens=4000, compact_ratio=0.70)
+        if was_compacted:
+            TOPIC_HISTORY[(chat_id, thread_id)] = compacted
+            history_entries = compacted
+    except Exception:
+        pass
+
     messages: list[dict] = [{"role": "system", "content": system_prompt}]
-    for turn in get_topic_history(chat_id, thread_id)[-3:]:
+    for turn in history_entries[-3:]:
         messages.append({"role": "user", "content": turn["user"][:1000]})
         messages.append({"role": "assistant", "content": turn["assistant"][:1200]})
     messages.append({"role": "user", "content": user_content})
@@ -554,9 +576,24 @@ def run_agent_turn(
 
     topic_name = get_topic_name(chat_id, thread_id)
     system_instruction = build_system_instruction(topic_name)
+    try:
+        from skill_manager import inject_matching_skills
+        system_instruction = inject_matching_skills(system_instruction, user_text)
+    except Exception:
+        pass
+
+    history_entries = get_topic_history(chat_id, thread_id)
+    try:
+        from compactor import compact_history
+        compacted, was_compacted = compact_history(history_entries, threshold_tokens=4000, compact_ratio=0.70)
+        if was_compacted:
+            TOPIC_HISTORY[(chat_id, thread_id)] = compacted
+            history_entries = compacted
+    except Exception:
+        pass
 
     contents: list[dict] = []
-    for turn in get_topic_history(chat_id, thread_id):
+    for turn in history_entries:
         contents.append({"role": "user", "parts": [part_text(turn["user"])]})
         contents.append({"role": "model", "parts": [part_text(turn["assistant"])]})
 
@@ -771,9 +808,11 @@ def handle_aggiorna_command(chat_id: int, thread_id: int | None, sender_id: int)
         return
 
     # 2. Verifica sintassi Python prima di riavviare (evita crash loop)
-    py_files = [str(p) for p in app_dir.glob("*.py")] + [
-        str(p) for p in (app_dir / "brain").glob("*.py")
-    ]
+    py_files = (
+        [str(p) for p in app_dir.glob("*.py")]
+        + [str(p) for p in (app_dir / "brain").glob("*.py")]
+        + ([str(p) for p in (app_dir / "tools").glob("*.py")] if (app_dir / "tools").exists() else [])
+    )
     if py_files:
         compile_res = subprocess.run(
             [sys.executable, "-m", "py_compile", *py_files],
@@ -995,6 +1034,90 @@ def main() -> None:
                             send_message(chat_id, f"Errore: {ve}", thread_id=thread_id)
                     continue
 
+                if user_text.startswith("/skills"):
+                    from skill_manager import handle_skills_command
+                    parts_sk = user_text.split(maxsplit=1)
+                    arg_sk = parts_sk[1].strip() if len(parts_sk) > 1 else ""
+                    send_message(chat_id, handle_skills_command(arg_sk), thread_id=thread_id)
+                    continue
+
+                if user_text.startswith("/capture"):
+                    from capture_router import route_capture
+                    parts_cap = user_text.split(maxsplit=1)
+                    raw_cap = parts_cap[1].strip() if len(parts_cap) > 1 else ""
+                    if not raw_cap:
+                        send_message(chat_id, "Uso: /capture <testo rapido da smistare in note, task ed eventi>", thread_id=thread_id)
+                    else:
+                        cap_res = route_capture(raw_cap, vault_dir=REPO_DIR)
+                        send_message(chat_id, cap_res["receipt"], thread_id=thread_id)
+                    continue
+
+                if user_text.startswith("/tasks"):
+                    import reminders
+                    parts_tk = user_text.split(maxsplit=1)
+                    arg_tk = parts_tk[1].strip() if len(parts_tk) > 1 else ""
+                    if arg_tk.lower().startswith("done "):
+                        res_done = reminders.mark_task_done(REPO_DIR, arg_tk[5:].strip())
+                        send_message(chat_id, res_done["message"], thread_id=thread_id)
+                    else:
+                        buckets = reminders.scan_open_tasks(REPO_DIR, upcoming_days=7)
+                        msg_tk = reminders.format_reminders_message(buckets, include_undated=True)
+                        send_message(
+                            chat_id,
+                            msg_tk or "Nessun task aperto trovato nel vault.",
+                            thread_id=thread_id,
+                        )
+                    continue
+
+                if user_text.startswith("/daily"):
+                    import daily_notes
+                    parts_dn = user_text.split(maxsplit=1)
+                    arg_dn = parts_dn[1].strip() if len(parts_dn) > 1 else ""
+                    if arg_dn:
+                        p_dn = daily_notes.append_to_daily_note(REPO_DIR, arg_dn)
+                        send_message(chat_id, f"Aggiunto alla daily note Daily/{p_dn.name}.", thread_id=thread_id)
+                    else:
+                        dn_info = daily_notes.ensure_daily_note(REPO_DIR, rollover_tasks=True)
+                        p_dn = dn_info["path"]
+                        preview = p_dn.read_text(encoding="utf-8", errors="replace")[:3500]
+                        send_message(chat_id, preview, thread_id=thread_id)
+                    continue
+
+                if user_text.startswith("/audit"):
+                    import auditor
+                    aud_res = auditor.run_vault_audit(REPO_DIR, stale_days=14)
+                    send_message(chat_id, aud_res["summary"], thread_id=thread_id)
+                    continue
+
+                if user_text.startswith("/dedupe"):
+                    import deduplicator
+                    ded_res = deduplicator.deduplicate_inbox(REPO_DIR, commit_git=True)
+                    send_message(
+                        chat_id,
+                        f"DEDUPLICAZIONE INBOX\n"
+                        f"• Duplicati trovati: {ded_res['scanned']}\n"
+                        f"• Note unite in Archive/Merged/: {len(ded_res['merged'])}\n"
+                        f"• Commit Git: {'sì' if ded_res['committed'] else 'no'}",
+                        thread_id=thread_id,
+                    )
+                    continue
+
+                if user_text.startswith("/review"):
+                    import weekly_review
+                    rev_res = weekly_review.generate_weekly_review(REPO_DIR)
+                    send_message(chat_id, rev_res["summary"], thread_id=thread_id)
+                    continue
+
+                if user_text.startswith("/flashback"):
+                    import resurfacer
+                    rf_res = resurfacer.run_resurfacer(REPO_DIR, min_age_days=30, top_k=3)
+                    send_message(
+                        chat_id,
+                        rf_res["message"] or "Nessun flashback contestuale trovato (servono note >=30 giorni).",
+                        thread_id=thread_id,
+                    )
+                    continue
+
                 if user_text.startswith("/coda"):
                     if "clear" in user_text.lower():
                         removed = clear_pending_tasks()
@@ -1028,6 +1151,40 @@ def main() -> None:
 
                 send_typing(chat_id, thread_id)
                 attachment_parts, media_ctx = process_attachments(message)
+
+                # Local whisper.cpp wrapper for incoming .ogg voice messages -> capture_router
+                if message.get("voice") and not user_text and media_ctx.get("audios"):
+                    audio_bytes, ext = media_ctx["audios"][0]
+                    transcript = transcribe_audio_local(audio_bytes, ext)
+                    if transcript:
+                        try:
+                            from capture_router import route_capture
+                            cap_res = route_capture(transcript, vault_dir=REPO_DIR)
+                            send_message(
+                                chat_id,
+                                f"Trascrizione vocale: {transcript}\n\n{cap_res['receipt']}",
+                                thread_id=thread_id,
+                            )
+                            continue
+                        except Exception as cap_exc:
+                            logger.debug(f"Capture router vocale saltato: {type(cap_exc).__name__}")
+                            user_text = transcript
+
+                # Lightweight corrective reply detector -> queue rule distillation for local_worker.py
+                if user_text:
+                    try:
+                        from user_rules import is_corrective_message
+                        if is_corrective_message(user_text):
+                            dedupe_hash = hashlib.sha256(user_text.strip().lower().encode("utf-8")).hexdigest()[:12]
+                            enqueue_system_task(
+                                title="Aggiorna regola utente",
+                                instructions=user_text,
+                                tool_groups="user_rule",
+                                notify_on_complete=False,
+                                dedupe_key=f"user_rule_{dedupe_hash}",
+                            )
+                    except Exception:
+                        pass
 
                 if not user_text and not attachment_parts:
                     continue

@@ -18,6 +18,7 @@ VALID_AI_MODES = frozenset({"auto", "on", "off"})
 LOCAL_CAMERIERE_TOOL_NAMES = frozenset({
     "list_files",
     "search_notes",
+    "search_vault",
     "read_file",
     "write_file",
     "delete_file",
@@ -102,7 +103,7 @@ def build_compact_local_system_prompt(topic_name: str) -> str:
     if len(index_md) > 1200:
         index_md = index_md[:1200] + "\n[... usa read_file('INDEX.md') se serve la mappa completa ...]"
     now_str = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M (%Z)")
-    return (
+    base_prompt = (
         f"Sei il Secondo Cervello locale (modalità offline/riserva). Data/ora: {now_str}. Topic: {topic_name}.\n"
         f"Regole essenziali:\n"
         f"1. Usa i tool per leggere/aggiornare note .md (Update-First, aggiorna _INDEX.md), Calendar o web.\n"
@@ -110,3 +111,9 @@ def build_compact_local_system_prompt(topic_name: str) -> str:
         f"3. Rispondi in italiano conciso, solo testo semplice senza Markdown (niente **, #, backtick o tabelle).\n"
         f"Mappa radice:\n{index_md}"
     )
+    try:
+        from user_rules import inject_user_rules
+        base_prompt = inject_user_rules(base_prompt, repo_dir=REPO_DIR)
+    except Exception:
+        pass
+    return base_prompt

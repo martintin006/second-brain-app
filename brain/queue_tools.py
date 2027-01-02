@@ -49,8 +49,12 @@ def enqueue_system_task(
     notify_on_complete: bool = False,
     tainted_source: bool = False,
     dedupe_key: str = "",
+    parent_id: str | None = None,
+    step_index: int | None = None,
+    subtask_prompt: str = "",
+    output: str | None = None,
 ) -> str:
-    """Accoda un task interno (es. da Heartbeat) con controllo di silenzio e taint tracking."""
+    """Accoda un task interno (es. da Heartbeat o orchestrator) con supporto sub-task map-reduce."""
     def _add(data: dict):
         if dedupe_key:
             for existing in data["tasks"]:
@@ -68,6 +72,10 @@ def enqueue_system_task(
             "notify_on_complete": bool(notify_on_complete),
             "tainted_source": bool(tainted_source),
             "dedupe_key": dedupe_key.strip(),
+            "parent_id": parent_id,
+            "step_index": step_index,
+            "subtask_prompt": subtask_prompt.strip(),
+            "output": output,
             "created_at": now_iso,
             "started_at": None,
             "finished_at": None,
@@ -173,13 +181,14 @@ def claim_next_task() -> dict | None:
     return with_queue_lock(_claim)
 
 
-def complete_task(task_id: str, status: str, summary: str) -> int:
+def complete_task(task_id: str, status: str, summary: str, output: str | None = None) -> int:
     def _done(data: dict):
         for t in data["tasks"]:
             if t["id"] == task_id:
                 t["status"] = status
                 t["finished_at"] = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M")
                 t["summary"] = summary[:2000]
+                t["output"] = (output if output is not None else summary)[:4000]
                 break
         active = [t for t in data["tasks"] if t["status"] in ("pending", "running")]
         finished = [t for t in data["tasks"] if t["status"] in ("done", "error")][-MAX_HISTORY_ARCHIVE:]
@@ -188,3 +197,73 @@ def complete_task(task_id: str, status: str, summary: str) -> int:
         return remaining, True
 
     return with_queue_lock(_done)
+
+
+def get_sibling_subtasks(parent_id: str) -> list[dict]:
+    """Return all tasks belonging to ``parent_id`` sorted by ``step_index``."""
+    if not parent_id:
+        return []
+
+    def _fetch(data: dict):
+        siblings = [
+            dict(t) for t in data["tasks"]
+            if t.get("parent_id") == parent_id
+        ]
+        siblings.sort(key=lambda t: (t.get("step_index") is None, t.get("step_index") or 0))
+        return siblings, False
+
+    return with_queue_lock(_fetch)
+
+
+def enqueue_subtask_batch(
+    parent_id: str,
+    title: str,
+    subtask_prompts: list[str],
+    context_files: str = "",
+    tool_groups: str = "",
+    tainted_source: bool = False,
+) -> list[str]:
+    """Enqueue an ordered sequence of atomic subtasks sharing ``parent_id``."""
+    def _batch(data: dict):
+        created_ids: list[str] = []
+        now_iso = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M")
+        for idx, prompt in enumerate(subtask_prompts, start=1):
+            clean = (prompt or "").strip()
+            if not clean:
+                continue
+            task_id = uuid.uuid4().hex[:8]
+            data["tasks"].append({
+                "id": task_id,
+                "title": f"{title.strip()} [{idx}/{len(subtask_prompts)}]",
+                "instructions": clean,
+                "subtask_prompt": clean,
+                "context_files": context_files.strip(),
+                "tool_groups": tool_groups.strip().lower(),
+                "status": "pending",
+                "notify_on_complete": False,
+                "tainted_source": bool(tainted_source),
+                "dedupe_key": "",
+                "parent_id": parent_id,
+                "step_index": idx,
+                "output": None,
+                "created_at": now_iso,
+                "started_at": None,
+                "finished_at": None,
+                "summary": None,
+            })
+            created_ids.append(task_id)
+        return created_ids, bool(created_ids)
+
+    return with_queue_lock(_batch)
+
+
+def record_subtask_output(task_id: str, output: str) -> None:
+    """Persist ``output`` on a subtask entry without altering its status."""
+    def _upd(data: dict):
+        for t in data["tasks"]:
+            if t["id"] == task_id:
+                t["output"] = (output or "")[:4000]
+                return True, True
+        return False, False
+
+    with_queue_lock(_upd)

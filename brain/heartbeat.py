@@ -536,12 +536,69 @@ def run_nightly_tidy_phase(
     if not dry_run:
         ensure_heartbeat_file(base)
         rotated = rotate_logs(config_dir=config_dir)
+
+        # Manutenzione autonoma silenziosa: auto-tagger, deduplicatore Inbox/, entity dossiers, audit digest
+        try:
+            import auto_tagger
+            tag_res = auto_tagger.normalize_vault_frontmatter(base, write=True)
+            if tag_res.get("updated"):
+                logger.info(f"Auto-tagger notturno: {tag_res['updated']}/{tag_res['scanned']} note aggiornate.")
+        except Exception as exc:
+            logger.warning(f"Auto-tagger notturno saltato: {type(exc).__name__}")
+
+        try:
+            import deduplicator
+            ded_res = deduplicator.deduplicate_inbox(base, commit_git=False)
+            if ded_res.get("merged"):
+                logger.info(f"Deduplicatore Inbox notturno: {len(ded_res['merged'])} note unite in Archive/Merged/.")
+        except Exception as exc:
+            logger.warning(f"Deduplicatore Inbox notturno saltato: {type(exc).__name__}")
+
+        try:
+            import entities
+            inbox_clean_txt = _clean_inbox_content(base)
+            daily_path = base / "Daily" / f"{now.strftime('%Y-%m-%d')}.md"
+            entity_blob = inbox_clean_txt
+            if daily_path.exists():
+                entity_blob += "\n\n" + daily_path.read_text(encoding="utf-8", errors="replace")[:4000]
+            if entity_blob.strip():
+                ent_res = entities.process_text_for_entities(
+                    entity_blob,
+                    vault_dir=base,
+                    date_str=now.strftime("%Y-%m-%d"),
+                    llm_fn=None,
+                )
+                if ent_res.get("updated_dossiers"):
+                    logger.info(f"Entity dossiers aggiornati: {len(ent_res['updated_dossiers'])}")
+        except Exception as exc:
+            logger.warning(f"Entity extraction notturna saltata: {type(exc).__name__}")
+
         idx_res = rebuild_vault_indexes(base)
         try:
             reindex_stats = reindex_all_notes(compute_embeddings=compute_embeddings)
             logger.info(f"Reindex ibrido completato: {reindex_stats}")
         except Exception as exc:
             logger.warning(f"Errore reindex SQLite notturno: {type(exc).__name__}")
+
+        # Indicizzazione incrementale FTS5 + SHA-256 (vault_index.db)
+        try:
+            import indexer as vault_indexer
+            vault_stats = vault_indexer.index_vault(vault_dir=base)
+            reindex_stats["vault_index"] = vault_stats
+            logger.info(f"Indicizzazione incrementale vault_index.db: {vault_stats}")
+        except Exception as exc:
+            logger.warning(f"Errore indicizzazione vault_index.db: {type(exc).__name__}")
+
+        # Audit silenzioso notturno (aggiorna Audit-Digest.md senza inviare notifiche Telegram)
+        try:
+            import auditor
+            aud_res = auditor.run_vault_audit(base, stale_days=14, now_dt=now.replace(tzinfo=None))
+            logger.info(
+                f"Audit notturno completato: score={aud_res.get('health_score')}/100, "
+                f"orphans={len(aud_res.get('orphans', []))}, stale={len(aud_res.get('stale_tasks', []))}"
+            )
+        except Exception as exc:
+            logger.warning(f"Audit notturno saltato: {type(exc).__name__}")
 
         if has_pending_inbox_notes(base):
             enqueue_fn(
@@ -608,6 +665,15 @@ def run_weekly_backup_phase(
         if state is not None:
             iso_y, iso_w, _ = now.isocalendar()
             state["last_runs"]["weekly_backup"] = f"{iso_y}-W{iso_w:02d}"
+
+        # Weekly review automatica (Reviews/YYYY-Www.md) in silenzio insieme al backup domenicale
+        try:
+            import weekly_review
+            rev = weekly_review.generate_weekly_review(REPO_DIR, now_dt=now.replace(tzinfo=None))
+            logger.info(f"Weekly review generata: {rev['path'].name}")
+        except Exception as exc:
+            logger.warning(f"Weekly review domenicale saltata: {type(exc).__name__}")
+
         return {"ok": True, "local": local_res, "upload": upload_res}
     except Exception as exc:
         logger.exception("Errore critico durante weekly_backup")
@@ -736,6 +802,9 @@ def build_fallback_brief(ctx: dict[str, Any]) -> str:
     if ctx.get("fitness"):
         lines.append(f"FORMA & GARMIN: {ctx['fitness']}")
         lines.append("")
+    if ctx.get("reminders"):
+        lines.append(ctx["reminders"])
+        lines.append("")
     lines.append(f"EMAIL (ultime 24h):\n{ctx['emails'][:1200]}")
     lines.append("")
     lines.append(f"CODA CUOCO AI LOCALE:\n{ctx['queue']}")
@@ -758,6 +827,36 @@ def run_morning_brief_phase(
     now = now_dt or datetime.now(LOCAL_TZ)
     logger.info("=== Fase morning_brief ===")
     ctx = context_fn() if context_fn is not None else collect_morning_context(now_dt=now)
+
+    # Scadenze e follow-up automatici dal vault (solo se presenti)
+    reminders_text = ""
+    try:
+        import reminders
+        buckets = reminders.scan_open_tasks(REPO_DIR, now_dt=now.replace(tzinfo=None), upcoming_days=2)
+        reminders_text = reminders.format_reminders_message(buckets, include_undated=False)
+        if reminders_text:
+            ctx = dict(ctx)
+            ctx["reminders"] = reminders_text
+    except Exception as exc:
+        logger.debug(f"Scansione reminder mattutina saltata: {type(exc).__name__}")
+
+    # Daily note automatica con rollover dei task non completati
+    if not dry_run:
+        try:
+            import daily_notes
+            dn_res = daily_notes.ensure_daily_note(
+                REPO_DIR,
+                date_dt=now.replace(tzinfo=None),
+                calendar_text=ctx.get("calendar", ""),
+                rollover_tasks=True,
+            )
+            if dn_res.get("created"):
+                logger.info(
+                    f"Daily note creata: {dn_res['path'].name} "
+                    f"(task riportati={len(dn_res.get('rolled_over', []))})"
+                )
+        except Exception as exc:
+            logger.debug(f"Creazione daily note mattutina saltata: {type(exc).__name__}")
 
     brief_text = ""
     used_llm = False
@@ -800,12 +899,29 @@ def run_morning_brief_phase(
         brief_text = build_fallback_brief(ctx)
 
     chat_id, thread_id = _brief_target()
+    flashback_sent = False
     if not dry_run:
         send_fn(chat_id, brief_text, thread_id=thread_id, disable_notification=True)
         if state is not None:
             state["last_runs"]["morning_brief"] = now.strftime("%Y-%m-%d")
-    logger.info(f"Briefing mattutino preparato | used_llm={used_llm} | chat={chat_id} thread={thread_id}")
-    return {"ok": True, "used_llm": used_llm, "text": brief_text}
+        # Contextual Flashback mattutino (1x al giorno via resurfacer.py)
+        try:
+            import resurfacer
+            rf_res = resurfacer.run_resurfacer(
+                vault_dir=REPO_DIR,
+                calendar_events_text=ctx.get("calendar", ""),
+                min_age_days=30,
+                top_k=3,
+                now_dt=now.replace(tzinfo=None),
+                send_fn=send_fn,
+                chat_id=chat_id,
+                thread_id=thread_id,
+            )
+            flashback_sent = bool(rf_res.get("sent"))
+        except Exception as exc:
+            logger.warning(f"Resurfacer mattutino saltato: {type(exc).__name__}")
+    logger.info(f"Briefing mattutino preparato | used_llm={used_llm} | flashback={flashback_sent} | chat={chat_id} thread={thread_id}")
+    return {"ok": True, "used_llm": used_llm, "text": brief_text, "flashback_sent": flashback_sent}
 
 
 def run_morning_garmin_phase(
@@ -937,6 +1053,23 @@ def run_daytime_check_phase(
                     changes.append(f"sensor_{sensor_name}")
             except Exception as exc:
                 logger.warning(f"Errore sensore '{sensor_name}': {type(exc).__name__}")
+
+        # Promemoria scadenze task (max 1 volta al giorno per chiave)
+        try:
+            import reminders
+            buckets = reminders.scan_open_tasks(base, now_dt=now_dt.replace(tzinfo=None), upcoming_days=0)
+            urgent_msg = reminders.format_reminders_message(
+                {"overdue": buckets["overdue"], "due_today": buckets["due_today"], "upcoming": []},
+                include_undated=False,
+            )
+            if urgent_msg:
+                dedupe_k = f"task_reminders:{now_dt.strftime('%Y-%m-%d')}"
+                if _should_send_alert(state, dedupe_k, now_dt, cooldown_hours=20):
+                    chat_id, thread_id = _notification_target_topic_151()
+                    send_fn(chat_id, urgent_msg, thread_id=thread_id, disable_notification=True)
+                    _mark_alert_sent(state, dedupe_k, now_dt)
+        except Exception as exc:
+            logger.debug(f"Reminder diurni saltati: {type(exc).__name__}")
 
     # 5. Accoda al Cuoco SOLO se ci sono novità testuali (inbox / email / calendar)
     llm_changes = [c for c in changes if not c.startswith("nuova_attivita_garmin")]
