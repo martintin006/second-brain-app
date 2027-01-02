@@ -196,3 +196,57 @@ def test_nightly_tidy_runs_autonomous_maintenance_silently(tmp_path):
     assert enqueued == []  # inbox empty -> zero LLM tasks
     assert (vault / "Audit-Digest.md").exists()
     assert "topic:" in (vault / "note.md").read_text(encoding="utf-8")
+
+
+def test_voice_mime_normalization_and_fallback():
+    from unittest.mock import patch
+    import bot
+    from brain import gemini_client, local_media
+
+    # Strip '; codecs=opus' that Gemini inlineData rejects
+    assert gemini_client.normalize_mime_type("audio/ogg; codecs=opus") == "audio/ogg"
+    part = gemini_client.part_bytes(b"abc", "audio/ogg; codecs=opus")
+    assert part["inlineData"]["mimeType"] == "audio/ogg"
+
+    # whisper timeout returns None instead of crashing bot loop
+    import subprocess as sp
+    with (
+        patch.object(local_media, "is_whisper_available", return_value=True),
+        patch.object(local_media.subprocess, "run", side_effect=sp.TimeoutExpired(cmd="whisper", timeout=180)),
+    ):
+        assert local_media.transcribe_audio_local(b"oggdata", ".wav") is None
+
+    # Fallback chain: whisper unavailable -> Gemini cloud transcription -> reply with header
+    with (
+        patch.object(bot, "transcribe_audio_local", return_value=None),
+        patch.object(bot, "get_ai_mode", return_value="auto"),
+        patch.object(bot, "transcribe_audio_gemini", return_value="Che impegni ho domani?"),
+        patch.object(bot, "run_agent_turn", return_value="Domani hai Standup alle 09:00.") as mock_turn,
+    ):
+        reply = bot.handle_voice_message(
+            user_text="",
+            attachment_parts=[{"inlineData": {"mimeType": "audio/ogg", "data": "AA=="}}],
+            media_ctx={"images": [], "audios": [(b"ogg", ".ogg", "audio/ogg")], "extra_texts": []},
+            chat_id=123,
+            thread_id=None,
+        )
+        assert "Trascrizione (gemini): Che impegni ho domani?" in reply
+        assert "Domani hai Standup alle 09:00." in reply
+        # Audio bytes must not be duplicated once transcribed
+        passed_parts = mock_turn.call_args.args[1]
+        assert all("inlineData" not in p for p in passed_parts)
+
+    # /locale on without whisper returns a clear, helpful message instead of silence
+    with (
+        patch.object(bot, "transcribe_audio_local", return_value=None),
+        patch.object(bot, "get_ai_mode", return_value="on"),
+    ):
+        reply_local = bot.handle_voice_message(
+            user_text="",
+            attachment_parts=[{"inlineData": {"mimeType": "audio/ogg", "data": "AA=="}}],
+            media_ctx={"images": [], "audios": [(b"ogg", ".ogg", "audio/ogg")], "extra_texts": []},
+            chat_id=123,
+            thread_id=None,
+        )
+        assert "Non sono riuscito a trascrivere" in reply_local
+

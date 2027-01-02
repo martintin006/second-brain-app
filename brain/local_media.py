@@ -89,66 +89,73 @@ def transcribe_audio_local(audio_bytes: bytes, ext: str = ".ogg") -> str | None:
         return None
 
     clean_ext = ext.lower() if ext.startswith(".") else f".{ext.lower()}"
-    with tempfile.TemporaryDirectory(prefix="sb_whisper_") as tmpdir:
-        tmp_path = Path(tmpdir)
-        in_path = tmp_path / f"input{clean_ext}"
-        in_path.write_bytes(audio_bytes)
+    try:
+        with tempfile.TemporaryDirectory(prefix="sb_whisper_") as tmpdir:
+            tmp_path = Path(tmpdir)
+            in_path = tmp_path / f"input{clean_ext}"
+            in_path.write_bytes(audio_bytes)
 
-        target_wav = in_path
-        if clean_ext != ".wav":
-            ffmpeg_bin = shutil.which("ffmpeg")
-            if not ffmpeg_bin:
-                logger.warning("ffmpeg non trovato: impossibile convertire audio non-WAV per whisper.cpp.")
-                return None
-            target_wav = tmp_path / "input.wav"
-            conv = subprocess.run(
+            target_wav = in_path
+            if clean_ext != ".wav":
+                ffmpeg_bin = shutil.which("ffmpeg")
+                if not ffmpeg_bin:
+                    logger.warning("ffmpeg non trovato: impossibile convertire audio non-WAV per whisper.cpp.")
+                    return None
+                target_wav = tmp_path / "input.wav"
+                conv = subprocess.run(
+                    [
+                        ffmpeg_bin,
+                        "-y",
+                        "-i",
+                        str(in_path),
+                        "-ar",
+                        "16000",
+                        "-ac",
+                        "1",
+                        "-c:a",
+                        "pcm_s16le",
+                        str(target_wav),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                if conv.returncode != 0 or not target_wav.exists():
+                    logger.warning(f"Errore conversione ffmpeg per whisper.cpp: rc={conv.returncode}")
+                    return None
+
+            proc = subprocess.run(
                 [
-                    ffmpeg_bin,
-                    "-y",
-                    "-i",
-                    str(in_path),
-                    "-ar",
-                    "16000",
-                    "-ac",
-                    "1",
-                    "-c:a",
-                    "pcm_s16le",
+                    str(WHISPER_BIN),
+                    "-m",
+                    str(WHISPER_MODEL),
+                    "-f",
                     str(target_wav),
+                    "-l",
+                    "auto",
+                    "-nt",
                 ],
                 capture_output=True,
                 text=True,
-                timeout=60,
+                errors="replace",
+                timeout=180,
                 check=False,
             )
-            if conv.returncode != 0 or not target_wav.exists():
-                logger.warning(f"Errore conversione ffmpeg per whisper.cpp: rc={conv.returncode}")
+            if proc.returncode != 0:
+                logger.warning(f"Errore esecuzione whisper-cli: rc={proc.returncode}")
                 return None
 
-        proc = subprocess.run(
-            [
-                str(WHISPER_BIN),
-                "-m",
-                str(WHISPER_MODEL),
-                "-f",
-                str(target_wav),
-                "-l",
-                "auto",
-                "-nt",
-            ],
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=180,
-            check=False,
-        )
-        if proc.returncode != 0:
-            logger.warning(f"Errore esecuzione whisper-cli: rc={proc.returncode}")
-            return None
-
-        lines = []
-        for raw_line in (proc.stdout or "").splitlines():
-            cleaned = _TIMESTAMP_LINE_RE.sub("", raw_line).strip()
-            if cleaned:
-                lines.append(cleaned)
-        transcript = " ".join(lines).strip()
-        return transcript or None
+            lines = []
+            for raw_line in (proc.stdout or "").splitlines():
+                cleaned = _TIMESTAMP_LINE_RE.sub("", raw_line).strip()
+                if cleaned:
+                    lines.append(cleaned)
+            transcript = " ".join(lines).strip()
+            return transcript or None
+    except subprocess.TimeoutExpired:
+        logger.warning("Timeout durante trascrizione audio locale (ffmpeg/whisper-cli).")
+        return None
+    except OSError as exc:
+        logger.warning(f"Errore OS durante trascrizione audio locale: {exc}")
+        return None

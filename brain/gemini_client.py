@@ -17,10 +17,16 @@ def part_text(text: str) -> dict:
     return {"text": text}
 
 
+def normalize_mime_type(mime_type: str, fallback: str = "application/octet-stream") -> str:
+    """Strip parameters such as '; codecs=opus' that Gemini inlineData rejects."""
+    clean = (mime_type or "").split(";", 1)[0].strip().lower()
+    return clean or fallback
+
+
 def part_bytes(data: bytes, mime_type: str) -> dict:
     return {
         "inlineData": {
-            "mimeType": mime_type,
+            "mimeType": normalize_mime_type(mime_type),
             "data": base64.b64encode(data).decode("ascii"),
         }
     }

@@ -214,14 +214,22 @@ def process_attachments(message: dict) -> tuple[list[dict], dict]:
         parts.append(notice_part)
         media_ctx["extra_texts"].append(notice_part["text"])
 
-    voice_or_audio = message.get("voice") or message.get("audio")
+    voice_or_audio = message.get("voice") or message.get("audio") or message.get("video_note")
     if voice_or_audio:
-        mime = voice_or_audio.get("mime_type", "audio/ogg")
+        raw_mime = voice_or_audio.get("mime_type") or (
+            "video/mp4" if message.get("video_note") else "audio/ogg"
+        )
+        mime = raw_mime.split(";", 1)[0].strip().lower() or "audio/ogg"
         audio_bytes = download_telegram_file_to_ram(voice_or_audio["file_id"])
-        ext = ".mp3" if "mpeg" in mime else (".m4a" if "mp4" in mime else ".ogg")
+        ext = (
+            ".mp3" if "mpeg" in mime or "mp3" in mime
+            else (".m4a" if "mp4" in mime or "m4a" in mime
+            else (".wav" if "wav" in mime
+            else ".ogg"))
+        )
         fname = voice_or_audio.get("file_name") or f"vocale_{msg_id}{ext}"
         parts.append(part_bytes(audio_bytes, mime))
-        media_ctx["audios"].append((audio_bytes, ext))
+        media_ctx["audios"].append((audio_bytes, ext, mime))
         notice_part = _persist_attachment_notice(fname, audio_bytes)
         parts.append(notice_part)
         media_ctx["extra_texts"].append(notice_part["text"])
@@ -408,7 +416,8 @@ def _build_local_user_content(user_text: str, media_ctx: dict) -> tuple[str | li
     for extra in media_ctx.get("extra_texts") or []:
         text_blocks.append(extra)
 
-    for audio_bytes, ext in media_ctx.get("audios") or []:
+    for audio_item in media_ctx.get("audios") or []:
+        audio_bytes, ext = audio_item[0], audio_item[1]
         transcript = transcribe_audio_local(audio_bytes, ext)
         if transcript:
             text_blocks.append(f"[Trascrizione locale vocale ({ext})]:\n{transcript}")
@@ -551,6 +560,88 @@ def run_local_agent_turn(
         clear_outbox_files()
         logger.error(f"Errore esecuzione motore locale: {type(exc).__name__}")
         return f"Errore comunicazione con il motore AI locale: {exc}"
+
+
+def transcribe_audio_gemini(audio_bytes: bytes, mime_type: str = "audio/ogg") -> str | None:
+    """Fallback cloud transcription via Gemini when local whisper.cpp is unavailable."""
+    if not audio_bytes:
+        return None
+    try:
+        resp_json = call_gemini_with_retry(
+            contents=[{
+                "role": "user",
+                "parts": [
+                    part_bytes(audio_bytes, mime_type),
+                    part_text(
+                        "Trascrivi fedelmente questo messaggio audio in testo semplice. "
+                        "Rispondi SOLO con la trascrizione, senza commenti o prefissi."
+                    ),
+                ],
+            }],
+            system_instruction="Sei un trascrittore audio fedele. Restituisci esclusivamente il testo pronunciato.",
+            tools_decl=None,
+            thinking_level=None,
+            temperature=0.0,
+        )
+        candidates = resp_json.get("candidates") or []
+        if not candidates:
+            return None
+        parts = (candidates[0].get("content") or {}).get("parts") or []
+        text = "".join(p["text"] for p in parts if "text" in p and not p.get("thought")).strip()
+        return text or None
+    except Exception as exc:
+        logger.warning(f"Trascrizione fallback Gemini non riuscita: {type(exc).__name__}")
+        return None
+
+
+def transcribe_voice_with_fallback(audio_bytes: bytes, ext: str = ".ogg", mime_type: str = "audio/ogg") -> tuple[str | None, str]:
+    """Try local whisper.cpp first, then Gemini cloud fallback (unless /locale on).
+
+    Returns ``(transcript, engine_used)`` where ``engine_used`` is
+    ``"whisper"``, ``"gemini"``, or ``"none"``.
+    """
+    transcript = transcribe_audio_local(audio_bytes, ext)
+    if transcript:
+        return transcript, "whisper"
+
+    if get_ai_mode() != "on":
+        cloud_transcript = transcribe_audio_gemini(audio_bytes, mime_type=mime_type)
+        if cloud_transcript:
+            return cloud_transcript, "gemini"
+
+    return None, "none"
+
+
+def handle_voice_message(
+    user_text: str,
+    attachment_parts: list[dict],
+    media_ctx: dict,
+    chat_id: int,
+    thread_id: int | None,
+) -> str:
+    """Guarantee a clear reply for incoming Telegram voice/audio/video_note messages."""
+    audio_item = media_ctx["audios"][0]
+    audio_bytes, ext = audio_item[0], audio_item[1]
+    mime_type = audio_item[2] if len(audio_item) > 2 else "audio/ogg"
+
+    transcript, engine = transcribe_voice_with_fallback(audio_bytes, ext=ext, mime_type=mime_type)
+    if not transcript:
+        # If local mode is off/auto, still let run_agent_turn try multimodal Gemini directly
+        if get_ai_mode() != "on" and attachment_parts:
+            fallback_prompt = user_text or "Ascolta il messaggio vocale allegato e rispondi chiaramente in italiano."
+            return run_agent_turn(fallback_prompt, attachment_parts, chat_id, thread_id, media_ctx=media_ctx)
+        return (
+            "Non sono riuscito a trascrivere il messaggio vocale: "
+            "whisper.cpp/ffmpeg non sono disponibili in locale e Gemini non è utilizzabile "
+            "in modalità /locale on. Prova a disattivare /locale on (/locale auto) oppure invia testo."
+        )
+
+    effective_text = f"{user_text}\n\n{transcript}".strip() if user_text else transcript
+    # Pass the clean transcript + attachment reference (without duplicating raw audio bytes)
+    non_audio_parts = [p for p in attachment_parts if "inlineData" not in p]
+    reply = run_agent_turn(effective_text, non_audio_parts, chat_id, thread_id, media_ctx={"images": [], "audios": [], "extra_texts": media_ctx.get("extra_texts") or []})
+    header = f"🎙️ Trascrizione ({engine}): {transcript}"
+    return f"{header}\n\n{reply}"
 
 
 def run_agent_turn(
@@ -1149,48 +1240,44 @@ def main() -> None:
                         send_message(chat_id, f"❌ Impossibile eseguire /undo: {e}", thread_id=thread_id)
                     continue
 
-                send_typing(chat_id, thread_id)
-                attachment_parts, media_ctx = process_attachments(message)
+                try:
+                    send_typing(chat_id, thread_id)
+                    attachment_parts, media_ctx = process_attachments(message)
 
-                # Local whisper.cpp wrapper for incoming .ogg voice messages -> capture_router
-                if message.get("voice") and not user_text and media_ctx.get("audios"):
-                    audio_bytes, ext = media_ctx["audios"][0]
-                    transcript = transcribe_audio_local(audio_bytes, ext)
-                    if transcript:
+                    # Guaranteed response path for incoming voice/audio/video_note messages
+                    if (message.get("voice") or message.get("audio") or message.get("video_note")) and media_ctx.get("audios"):
+                        reply = handle_voice_message(user_text, attachment_parts, media_ctx, chat_id, thread_id)
+                        send_message(chat_id, reply, thread_id=thread_id)
+                        continue
+
+                    # Lightweight corrective reply detector -> queue rule distillation for local_worker.py
+                    if user_text:
                         try:
-                            from capture_router import route_capture
-                            cap_res = route_capture(transcript, vault_dir=REPO_DIR)
-                            send_message(
-                                chat_id,
-                                f"Trascrizione vocale: {transcript}\n\n{cap_res['receipt']}",
-                                thread_id=thread_id,
-                            )
-                            continue
-                        except Exception as cap_exc:
-                            logger.debug(f"Capture router vocale saltato: {type(cap_exc).__name__}")
-                            user_text = transcript
+                            from user_rules import is_corrective_message
+                            if is_corrective_message(user_text):
+                                dedupe_hash = hashlib.sha256(user_text.strip().lower().encode("utf-8")).hexdigest()[:12]
+                                enqueue_system_task(
+                                    title="Aggiorna regola utente",
+                                    instructions=user_text,
+                                    tool_groups="user_rule",
+                                    notify_on_complete=False,
+                                    dedupe_key=f"user_rule_{dedupe_hash}",
+                                )
+                        except Exception:
+                            pass
 
-                # Lightweight corrective reply detector -> queue rule distillation for local_worker.py
-                if user_text:
-                    try:
-                        from user_rules import is_corrective_message
-                        if is_corrective_message(user_text):
-                            dedupe_hash = hashlib.sha256(user_text.strip().lower().encode("utf-8")).hexdigest()[:12]
-                            enqueue_system_task(
-                                title="Aggiorna regola utente",
-                                instructions=user_text,
-                                tool_groups="user_rule",
-                                notify_on_complete=False,
-                                dedupe_key=f"user_rule_{dedupe_hash}",
-                            )
-                    except Exception:
-                        pass
+                    if not user_text and not attachment_parts:
+                        continue
 
-                if not user_text and not attachment_parts:
-                    continue
-
-                reply = run_agent_turn(user_text, attachment_parts, chat_id, thread_id, media_ctx=media_ctx)
-                send_message(chat_id, reply, thread_id=thread_id)
+                    reply = run_agent_turn(user_text, attachment_parts, chat_id, thread_id, media_ctx=media_ctx)
+                    send_message(chat_id, reply, thread_id=thread_id)
+                except Exception as msg_exc:
+                    logger.exception(f"Errore elaborazione messaggio ({type(msg_exc).__name__})")
+                    send_message(
+                        chat_id,
+                        f"Si è verificato un errore durante l'elaborazione del messaggio ({type(msg_exc).__name__}). Riprova tra poco.",
+                        thread_id=thread_id,
+                    )
 
         except Exception as e:
             logger.error(f"Errore nel loop principale: {type(e).__name__}")
