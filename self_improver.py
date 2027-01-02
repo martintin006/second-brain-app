@@ -150,10 +150,11 @@ def run_self_improve_cycle(
 
     summary = telemetry.summarize_telemetry(since_days=14, telemetry_file=telemetry_file, now_dt=now)
 
-    # 1. Auto-apply prompt refinements (USER_RULES.md / SYSTEM_PROMPT.md)
+    # 1. Auto-apply prompt refinements ONLY to USER_RULES.md (SYSTEM_PROMPT.md stays proposal-only)
     p_res = prompt_evolver.evolve_prompts(
         summary,
         app_dir=base_app,
+        repo_dir=base_repo,
         llm_fn=prompt_llm_fn,
         auto_apply=True,
     )
@@ -187,10 +188,9 @@ def run_self_improve_cycle(
 
     lines: list[str] = []
     if p_res.get("changed"):
-        lines.append(
-            f"• Prompt aggiornati: {len(p_res.get('rules_added', []))} regole"
-            + (" + SYSTEM_PROMPT.md" if p_res.get("system_updated") else "")
-        )
+        lines.append(f"• Prompt aggiornati: {len(p_res.get('rules_added', []))} regole in USER_RULES.md")
+    if p_res.get("system_proposal_saved"):
+        lines.append("• Proposta per SYSTEM_PROMPT.md salvata in proposals/prompts/ (revisione manuale)")
     if a_res.get("changed"):
         lines.append(
             f"• Automazioni ottimizzate: {a_res.get('rationale', 'HEARTBEAT.md aggiornato')}"

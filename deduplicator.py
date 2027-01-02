@@ -166,6 +166,10 @@ def deduplicate_inbox(
 ) -> dict:
     """Merge duplicate ``Inbox/`` notes into canonical notes and archive originals."""
     root = Path(vault_dir)
+    try:
+        indexer.index_vault(root)
+    except Exception:
+        pass
     duplicates = find_inbox_duplicates(root, threshold=threshold)
     merged_items: list[dict] = []
     errors: list[str] = []

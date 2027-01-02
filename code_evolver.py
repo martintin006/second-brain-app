@@ -23,6 +23,26 @@ APP_DIR = Path(__file__).resolve().parent
 BACKUPS_DIR = CONFIG_DIR / "backups" / "self_improve"
 
 _EXCLUDED_COPY_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", ".venv", "venv", "node_modules"})
+_CORE_PROTECTED_FILES = frozenset({"bot.py", "local_worker.py", "heartbeat.py"})
+_CORE_PROTECTED_DIRS = frozenset({"brain"})
+
+
+def is_protected_core_path(app_dir: Path, rel_path: str) -> bool:
+    """Return True if ``rel_path`` targets a protected core file or ``brain/``."""
+    clean = (rel_path or "").strip().lstrip("/\\")
+    if not clean:
+        return True
+    target = (app_dir / clean).resolve()
+    if not target.is_relative_to(app_dir.resolve()):
+        return True
+    parts = target.relative_to(app_dir.resolve()).parts
+    if not parts:
+        return True
+    if parts[0] in _CORE_PROTECTED_DIRS:
+        return True
+    if len(parts) == 1 and parts[0] in _CORE_PROTECTED_FILES:
+        return True
+    return False
 
 
 def _default_qwen_code_call(prompt: str) -> str:
@@ -64,7 +84,7 @@ def _extract_json(raw: str) -> dict[str, Any] | None:
         return None
 
 
-def _safe_target_rel(app_dir: Path, rel_path: str) -> Path | None:
+def _safe_target_rel(app_dir: Path, rel_path: str, allow_core: bool = False) -> Path | None:
     clean = (rel_path or "").strip().lstrip("/\\")
     if not clean or not clean.endswith(".py"):
         return None
@@ -73,6 +93,8 @@ def _safe_target_rel(app_dir: Path, rel_path: str) -> Path | None:
         return None
     parts = target.relative_to(app_dir.resolve()).parts
     if any(p.startswith(".") or p in _EXCLUDED_COPY_DIRS for p in parts):
+        return None
+    if not allow_core and is_protected_core_path(app_dir, clean):
         return None
     return target
 
@@ -87,14 +109,15 @@ def validate_patch_in_sandbox(
     new_content: str,
     run_tests: bool = True,
     pytest_args: list[str] | None = None,
+    allow_core: bool = False,
 ) -> tuple[bool, str]:
     """Validate ``rel_path`` replacement in an isolated temp copy via py_compile + pytest."""
     with tempfile.TemporaryDirectory(prefix="sb_evolve_val_") as tmpdir:
         sandbox = Path(tmpdir) / "app"
         shutil.copytree(app_dir, sandbox, ignore=_ignore_copy)
-        target = _safe_target_rel(sandbox, rel_path)
+        target = _safe_target_rel(sandbox, rel_path, allow_core=allow_core)
         if target is None:
-            return False, f"Percorso target non valido: {rel_path}"
+            return False, f"Percorso target non valido o protetto: {rel_path}"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(new_content, encoding="utf-8")
 
@@ -167,10 +190,20 @@ def apply_validated_patch(
     run_tests: bool = True,
     pytest_args: list[str] | None = None,
     commit_git: bool = False,
+    allow_core: bool = False,
 ) -> dict[str, Any]:
     """Validate ``new_content`` in sandbox; apply to ``app_dir`` ONLY if validation passes."""
     base = Path(app_dir) if app_dir is not None else APP_DIR
-    target = _safe_target_rel(base, rel_path)
+    if not allow_core and is_protected_core_path(base, rel_path):
+        clean_check = (rel_path or "").strip().lstrip("/\\")
+        if clean_check and clean_check.endswith(".py") and (base / clean_check).resolve().is_relative_to(base.resolve()):
+            return {
+                "ok": False,
+                "applied": False,
+                "reason": f"protected_core_file:{rel_path}",
+                "detail": "Sovrascrittura automatica dei file core (bot.py, local_worker.py, heartbeat.py, brain/) bloccata.",
+            }
+    target = _safe_target_rel(base, rel_path, allow_core=allow_core)
     if target is None:
         return {"ok": False, "applied": False, "reason": f"invalid_target:{rel_path}"}
 
@@ -180,6 +213,7 @@ def apply_validated_patch(
         new_content=new_content,
         run_tests=run_tests,
         pytest_args=pytest_args,
+        allow_core=allow_core,
     )
     if not valid:
         return {"ok": False, "applied": False, "reason": "validation_failed", "detail": detail}
@@ -206,6 +240,7 @@ def evolve_code(
     llm_fn: Callable[[str], str] | None = None,
     run_tests: bool = True,
     commit_git: bool = False,
+    allow_core: bool = False,
 ) -> dict[str, Any]:
     """Ask local Qwen to fix a recurring error, validate in sandbox, and auto-apply if green."""
     base = Path(app_dir) if app_dir is not None else APP_DIR
@@ -245,6 +280,7 @@ def evolve_code(
         backup_dir=backup_dir,
         run_tests=run_tests,
         commit_git=commit_git,
+        allow_core=allow_core,
     )
 
     pdir = base / "proposals" / "code"
@@ -264,6 +300,7 @@ def build_approved_feature(
     llm_fn: Callable[[str], str] | None = None,
     run_tests: bool = True,
     commit_git: bool = False,
+    allow_core: bool = False,
 ) -> dict[str, Any]:
     """Generate and validate an already-approved feature proposal using local Qwen."""
     base = Path(app_dir) if app_dir is not None else APP_DIR
@@ -295,4 +332,5 @@ def build_approved_feature(
         backup_dir=backup_dir,
         run_tests=run_tests,
         commit_git=commit_git,
+        allow_core=allow_core,
     )

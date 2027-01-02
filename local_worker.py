@@ -118,24 +118,48 @@ def execute_autonomous_tool(tool_name: str, args: dict, turn_state: dict) -> str
             return str(exec_update_event(**args))
 
         if tool_name == "write_file" and args.get("file_path") and "content" in args:
-            # Synthesize [[WikiLinks]] before committing to Git
-            linked_targets: list[str] = []
+            import re as _re
+            args = dict(args)
+            rel_str = str(args["file_path"]).strip().lstrip("/\\")
+            note_abs = (REPO_DIR / rel_str).resolve()
+            content_str = str(args["content"])
+
+            # 1. Normalize YAML frontmatter BEFORE write_file commits to Git
+            try:
+                import auto_tagger
+                content_str, _, _ = auto_tagger.normalize_frontmatter_text(
+                    content_str,
+                    note_abs,
+                    REPO_DIR,
+                    date_str=datetime.now(LOCAL_TZ).strftime("%Y-%m-%d"),
+                )
+            except Exception as tag_exc:
+                logger.debug(f"Auto-tagger pre-write saltato: {type(tag_exc).__name__}")
+
+            # 2. Synthesize [[WikiLinks]] BEFORE write_file commits to Git
+            cur_title = note_abs.stem
+            all_targets: set[str] = set()
+            title_to_path: dict[str, Path] = {}
             try:
                 import linker
                 lookup_map, title_to_path = linker.scan_vault_titles(REPO_DIR)
-                rel_p = Path(str(args["file_path"]))
-                cur_title = linker._extract_title(rel_p, str(args["content"]))
-                linked_content, linked_set = linker.autolink_text(
-                    str(args["content"]),
+                cur_title = linker._extract_title(note_abs, content_str)
+                content_str, linked_set = linker.autolink_text(
+                    content_str,
                     lookup_map,
                     current_title=cur_title,
                 )
-                args = dict(args)
-                args["content"] = linked_content
-                linked_targets = sorted(linked_set)
+                all_targets |= linked_set
+                _, body_part = linker._split_frontmatter(content_str)
+                for m in _re.finditer(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]", body_part):
+                    raw_t = m.group(1).strip()
+                    canonical = lookup_map.get(raw_t) or (raw_t if raw_t in title_to_path else None)
+                    if canonical and canonical.lower() != cur_title.lower():
+                        all_targets.add(canonical)
             except Exception as link_exc:
                 logger.debug(f"Auto-link pre-write saltato: {type(link_exc).__name__}")
 
+            args["content"] = content_str
             fn = TOOL_MAP.get(tool_name)
             if not fn:
                 return f"Errore: tool '{tool_name}' non esistente."
@@ -143,28 +167,33 @@ def execute_autonomous_tool(tool_name: str, args: dict, turn_state: dict) -> str
             if turn_state.get("external_data_read"):
                 mark_note_tainted(str(args["file_path"]))
 
-            # Update frontmatter (date/tags/topic), backlinks (related:) & check contradictions
-            try:
-                import auto_tagger
-                note_abs = (REPO_DIR / str(args["file_path"]).strip().lstrip("/\\")).resolve()
-                if note_abs.exists():
-                    auto_tagger.normalize_note_frontmatter(note_abs, REPO_DIR, write=True)
-            except Exception as tag_exc:
-                logger.debug(f"Auto-tagger post-write saltato: {type(tag_exc).__name__}")
-
-            try:
-                import linker
-                note_abs = (REPO_DIR / str(args["file_path"]).strip().lstrip("/\\")).resolve()
-                if note_abs.exists():
-                    linker.synthesize_links_for_note(note_abs, REPO_DIR, write=True)
-            except Exception as bl_exc:
-                logger.debug(f"Backlink update saltato: {type(bl_exc).__name__}")
+            # 3. Update related: backlinks on target notes only (never touch source note post-commit)
+            #    and commit if any target note changed, keeping the repo clean.
+            if all_targets:
+                try:
+                    import linker
+                    from brain.config import DRY_RUN
+                    from brain.memory_tools import _git_commit_push_unlocked, git_repo_lock
+                    if not DRY_RUN:
+                        updated_targets: list[str] = []
+                        with git_repo_lock():
+                            for target_title in sorted(all_targets):
+                                target_path = title_to_path.get(target_title)
+                                if target_path and target_path.resolve() != note_abs:
+                                    if linker.update_related_frontmatter(target_path, cur_title):
+                                        updated_targets.append(target_title)
+                            if updated_targets:
+                                _git_commit_push_unlocked(
+                                    f"Aggiorna backlink per {rel_str}"
+                                )
+                except Exception as bl_exc:
+                    logger.debug(f"Backlink update saltato: {type(bl_exc).__name__}")
 
             try:
                 import auditor
                 conflicts = auditor.check_contradictions(
-                    REPO_DIR / str(args["file_path"]).strip().lstrip("/\\"),
-                    content=str(args["content"]),
+                    note_abs,
+                    content=content_str,
                     top_k=3,
                 )
                 if conflicts:
@@ -229,6 +258,7 @@ def _distill_user_rule_task(task: dict) -> tuple[bool, str]:
 
         res = apply_user_rule(
             correction_text=task.get("instructions", ""),
+            repo_dir=REPO_DIR,
             llm_fn=_llm_distill if is_llama_ready(timeout=1.5) else None,
         )
         added = res.get("added")
@@ -251,7 +281,7 @@ def _run_self_improve_task(task: dict) -> tuple[bool, str]:
             repo_dir=REPO_DIR,
             force=bool(task.get("title", "").endswith("(manual)")),
             run_code_tests=True,
-            commit_git=True,
+            commit_git=False,
             send_fn=send_message,
             chat_id=WORKER_CHAT_ID,
             thread_id=WORKER_THREAD_ID,
@@ -280,7 +310,7 @@ def _run_self_improve_feature_task(task: dict) -> tuple[bool, str]:
             proposal,
             app_dir=APP_DIR,
             run_tests=True,
-            commit_git=True,
+            commit_git=False,
         )
         if res.get("applied"):
             feature_proposer.update_feature_status(pid, "implemented")

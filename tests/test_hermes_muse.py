@@ -363,7 +363,22 @@ def test_feature_08_resurfacer_contextual_flashback(vault_sandbox):
 def test_feature_09_user_rules_detector_and_update(tmp_path):
     assert user_rules.is_corrective_message("No, always use metric units.") is True
     assert user_rules.is_corrective_message("Instead of tables, use bullet points.") is True
+    assert user_rules.is_corrective_message("Da ora in poi usa sempre date ISO.") is True
+    assert user_rules.is_corrective_message("Ricorda di citare il file aggiornato.") is True
+    assert user_rules.is_corrective_message("Ricorda che lavoro in remoto il venerdi.") is True
+    assert user_rules.is_corrective_message("Preferisco che rispondi in punti elenco.") is True
+    assert user_rules.is_corrective_message("Non usare mai tabelle Markdown.") is True
+    # Avoid false positives on regular questions containing "sempre", "mai", or "invece"
     assert user_rules.is_corrective_message("What is the weather tomorrow?") is False
+    assert user_rules.is_corrective_message("Come mai oggi piove?") is False
+    assert user_rules.is_corrective_message("Il meteo dice sempre pioggia?") is False
+    assert user_rules.is_corrective_message("Controlli invece il calendario di domani?") is False
+
+    # Canonical path resolves to REPO_DIR / USER_RULES.md (falling back to APP_DIR when missing for read)
+    fake_repo = tmp_path / "vault"
+    fake_repo.mkdir()
+    assert user_rules.resolve_user_rules_path(repo_dir=fake_repo, for_write=True) == fake_repo / "USER_RULES.md"
+    assert user_rules.resolve_user_rules_path(repo_dir=fake_repo, for_write=False) == user_rules.DEFAULT_USER_RULES_PATH
 
     rules_file = tmp_path / "USER_RULES.md"
     r1 = user_rules.apply_user_rule(

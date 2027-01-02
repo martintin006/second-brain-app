@@ -104,19 +104,32 @@ def _append_system_addendum(system_prompt_path: Path, addendum: str, backup_dir:
 def evolve_prompts(
     telemetry_summary: dict[str, Any],
     app_dir: Path | str | None = None,
+    repo_dir: Path | str | None = None,
     backup_dir: Path | None = None,
     llm_fn: Callable[[str], str] | None = None,
     auto_apply: bool = True,
 ) -> dict[str, Any]:
-    """Analyze telemetry with Qwen and auto-apply safe prompt refinements."""
+    """Analyze telemetry with Qwen and auto-apply safe refinements to USER_RULES.md only.
+
+    Any suggested ``SYSTEM_PROMPT.md`` addendum is NEVER applied automatically; it is
+    saved strictly as a proposal in ``proposals/prompts/`` for manual review.
+    """
     base = Path(app_dir) if app_dir is not None else APP_DIR
     corrections = telemetry_summary.get("corrections") or []
     tool_errors = telemetry_summary.get("tool_errors") or {}
     if not corrections and not tool_errors:
-        return {"ok": True, "changed": False, "rules_added": [], "system_updated": False, "reason": "no_signals"}
+        return {
+            "ok": True,
+            "changed": False,
+            "rules_added": [],
+            "system_updated": False,
+            "system_proposal_saved": False,
+            "reason": "no_signals",
+        }
 
-    rules_path = base / "USER_RULES.md"
-    system_path = base / "SYSTEM_PROMPT.md"
+    from user_rules import apply_user_rule, resolve_user_rules_path
+
+    rules_path = resolve_user_rules_path(repo_dir=repo_dir, for_write=True) if repo_dir is not None else (base / "USER_RULES.md")
     existing_rules = rules_path.read_text(encoding="utf-8", errors="replace") if rules_path.exists() else ""
 
     prompt = (
@@ -152,29 +165,28 @@ def evolve_prompts(
         "ts": stamp,
         "rules_to_add": rules_to_add,
         "system_addendum": system_addendum,
+        "system_auto_applied": False,
         "rationale": rationale,
         "auto_applied": bool(auto_apply),
     }
     proposal_file.write_text(json.dumps(proposal_record, ensure_ascii=False, indent=2), encoding="utf-8")
 
     rules_added: list[str] = []
+    # Never auto-modify SYSTEM_PROMPT.md: proposals stay in proposals/prompts/ for manual review.
     system_updated = False
-    if auto_apply:
-        if rules_to_add:
-            _backup_file(rules_path, backup_dir=backup_dir)
-            from user_rules import apply_user_rule
-            for rule in rules_to_add:
-                res = apply_user_rule(rule, rules_path=rules_path, llm_fn=None)
-                if res.get("added"):
-                    rules_added.append(res["added"])
-        if system_addendum:
-            system_updated = _append_system_addendum(system_path, system_addendum, backup_dir=backup_dir)
+    if auto_apply and rules_to_add:
+        _backup_file(rules_path, backup_dir=backup_dir)
+        for rule in rules_to_add:
+            res = apply_user_rule(rule, rules_path=rules_path, llm_fn=None)
+            if res.get("added"):
+                rules_added.append(res["added"])
 
     return {
         "ok": True,
-        "changed": bool(rules_added or system_updated),
+        "changed": bool(rules_added),
         "rules_added": rules_added,
         "system_updated": system_updated,
+        "system_proposal_saved": bool(system_addendum),
         "rationale": rationale,
         "proposal_path": str(proposal_file),
     }

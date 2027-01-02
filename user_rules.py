@@ -15,9 +15,9 @@ APP_DIR = Path(__file__).resolve().parent
 DEFAULT_USER_RULES_PATH = APP_DIR / "USER_RULES.md"
 
 _CORRECTION_RE = re.compile(
-    r"(?:^\s*no\s*[,!.:]|"
-    r"\b(?:instead|always|never|from now on|don't ever|stop doing|"
-    r"invece|sempre|mai|da ora in poi|non fare piu|non fare più|preferisco che|ricorda di)\b)",
+    r"(?:^\s*no\s*[,!.:]"
+    r"|\b(?:da ora in poi|ricorda che|ricorda di|preferisco che|usa sempre|non usare mai"
+    r"|from now on|remember that|remember to|always use|never use|don't ever|stop doing|instead of)\b)",
     flags=re.IGNORECASE | re.UNICODE,
 )
 _WORD_RE = re.compile(r"\w+", flags=re.UNICODE)
@@ -42,14 +42,38 @@ def is_corrective_message(user_message: str) -> bool:
     return bool(_CORRECTION_RE.search(user_message.strip()))
 
 
-def _resolve_rules_path(rules_path: Path | str | None = None, repo_dir: Path | str | None = None) -> Path:
+def _get_configured_repo_dir(repo_dir: Path | str | None = None) -> Path | None:
+    if repo_dir is not None:
+        return Path(repo_dir)
+    try:
+        from brain.config import REPO_DIR
+        return Path(REPO_DIR)
+    except Exception:
+        return None
+
+
+def resolve_user_rules_path(
+    rules_path: Path | str | None = None,
+    repo_dir: Path | str | None = None,
+    for_write: bool = False,
+) -> Path:
+    """Resolve the canonical ``USER_RULES.md`` path: ``REPO_DIR/USER_RULES.md``
+    with fallback to ``APP_DIR/USER_RULES.md``.
+    """
     if rules_path is not None:
         return Path(rules_path)
-    if repo_dir is not None:
-        p = Path(repo_dir) / "USER_RULES.md"
-        if p.exists():
-            return p
+    base_repo = _get_configured_repo_dir(repo_dir)
+    if base_repo is not None:
+        repo_rules = base_repo / "USER_RULES.md"
+        if repo_rules.exists():
+            return repo_rules
+        if for_write and base_repo.exists():
+            return repo_rules
     return DEFAULT_USER_RULES_PATH
+
+
+def _resolve_rules_path(rules_path: Path | str | None = None, repo_dir: Path | str | None = None) -> Path:
+    return resolve_user_rules_path(rules_path=rules_path, repo_dir=repo_dir, for_write=False)
 
 
 def load_user_rules_text(rules_path: Path | str | None = None, repo_dir: Path | str | None = None) -> str:
@@ -124,15 +148,21 @@ def distill_rule(correction_text: str, llm_fn: Callable[[str], str] | None = Non
 def apply_user_rule(
     correction_text: str,
     rules_path: Path | str | None = None,
+    repo_dir: Path | str | None = None,
     llm_fn: Callable[[str], str] | None = None,
 ) -> dict:
     """Distill ``correction_text``, replace superseded rules, and persist ``USER_RULES.md``."""
-    target = Path(rules_path) if rules_path is not None else DEFAULT_USER_RULES_PATH
+    target = resolve_user_rules_path(rules_path=rules_path, repo_dir=repo_dir, for_write=True)
     new_rule = distill_rule(correction_text, llm_fn=llm_fn)
     if not new_rule:
         return {"added": None, "removed": [], "total": 0}
 
-    existing_text = target.read_text(encoding="utf-8", errors="replace") if target.exists() else _DEFAULT_HEADER
+    if target.exists():
+        existing_text = target.read_text(encoding="utf-8", errors="replace")
+    elif rules_path is None and target != DEFAULT_USER_RULES_PATH and DEFAULT_USER_RULES_PATH.exists():
+        existing_text = DEFAULT_USER_RULES_PATH.read_text(encoding="utf-8", errors="replace")
+    else:
+        existing_text = _DEFAULT_HEADER
     existing_rules = parse_rule_bullets(existing_text)
 
     kept: list[str] = []

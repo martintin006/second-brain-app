@@ -110,15 +110,21 @@ def test_prompt_evolver_auto_apply_and_rollback(tmp_path):
     )
     assert res["ok"] is True
     assert res["changed"] is True
-    assert res["system_updated"] is True
+    # SYSTEM_PROMPT.md must NEVER be modified automatically
+    assert res["system_updated"] is False
+    assert res["system_proposal_saved"] is True
     assert len(res["rules_added"]) == 1
     assert "ISO YYYY-MM-DD" in (app / "USER_RULES.md").read_text(encoding="utf-8")
-    assert "Verify a file exists" in (app / "SYSTEM_PROMPT.md").read_text(encoding="utf-8")
-    assert Path(res["proposal_path"]).exists()
-
-    # Rollback restores previous SYSTEM_PROMPT.md
-    assert prompt_evolver.rollback_last_backup("SYSTEM_PROMPT.md", app_dir=app, backup_dir=bdir) is True
     assert "Verify a file exists" not in (app / "SYSTEM_PROMPT.md").read_text(encoding="utf-8")
+    proposal_path = Path(res["proposal_path"])
+    assert proposal_path.exists()
+    proposal_data = json.loads(proposal_path.read_text(encoding="utf-8"))
+    assert proposal_data["system_auto_applied"] is False
+    assert "Verify a file exists" in proposal_data["system_addendum"]
+
+    # Rollback restores previous USER_RULES.md
+    assert prompt_evolver.rollback_last_backup("USER_RULES.md", app_dir=app, backup_dir=bdir) is True
+    assert "ISO YYYY-MM-DD" not in (app / "USER_RULES.md").read_text(encoding="utf-8")
 
 
 def test_automation_tuner_adjusts_interval_within_bounds(tmp_path):
@@ -252,6 +258,18 @@ def test_code_evolver_sandbox_validation_pass_and_reject(tmp_path):
     )
     assert esc["applied"] is False
 
+    # 5. Core protected files blocked unless allow_core=True
+    for core_rel in ("bot.py", "local_worker.py", "heartbeat.py", "brain/config.py"):
+        blocked = code_evolver.apply_validated_patch(
+            rel_path=core_rel,
+            new_content="x = 1\n",
+            app_dir=app,
+            backup_dir=bdir,
+            run_tests=False,
+        )
+        assert blocked["applied"] is False
+        assert blocked["reason"].startswith("protected_core_file:")
+
 
 def test_self_improver_adaptive_schedule_and_cycle(tmp_path):
     app = tmp_path / "app"
@@ -311,6 +329,9 @@ def test_self_improver_adaptive_schedule_and_cycle(tmp_path):
     assert res["prompt"]["changed"] is True
     assert res["automation"]["changed"] is True
     assert res["feature_proposal"] is not None
+    # USER_RULES.md canonical target is repo_dir / "USER_RULES.md"
+    assert (repo / "USER_RULES.md").exists()
+    assert "updated file paths" in (repo / "USER_RULES.md").read_text(encoding="utf-8").lower()
     # Two Telegram messages: feature proposal announcement + auto-applied report
     assert len(sent) == 2
 
@@ -338,3 +359,45 @@ def test_self_improver_adaptive_schedule_and_cycle(tmp_path):
         feature_llm_fn=lambda _: json.dumps({"none": True}),
     )
     assert res3["skipped"] is False
+
+
+def test_worker_write_file_normalizes_and_autolinks_before_commit(tmp_path, monkeypatch):
+    import local_worker
+
+    vault = tmp_path / "vault"
+    proj_dir = vault / "progetti"
+    proj_dir.mkdir(parents=True)
+    (proj_dir / "Atlas.md").write_text("# Atlas\nMain project note.\n", encoding="utf-8")
+
+    captured = {}
+
+    def fake_write_file(file_path, content, commit_message):
+        captured["file_path"] = file_path
+        captured["content"] = content
+        captured["commit_message"] = commit_message
+        dest = vault / file_path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(content, encoding="utf-8")
+        return "ok"
+
+    monkeypatch.setattr(local_worker, "REPO_DIR", vault)
+    monkeypatch.setitem(local_worker.TOOL_MAP, "write_file", fake_write_file)
+
+    # Disable git commit inside backlink update during isolated tmp test
+    import brain.memory_tools as mt
+    monkeypatch.setattr(mt, "_git_commit_push_unlocked", lambda msg: "skipped")
+
+    local_worker.execute_autonomous_tool(
+        "write_file",
+        {
+            "file_path": "progetti/Summary.md",
+            "content": "# Summary\nUpdated notes about Atlas today.\n",
+            "commit_message": "Add summary",
+        },
+        {"external_data_read": False},
+    )
+    assert "content" in captured
+    assert captured["content"].startswith("---\n")
+    assert "topic: progetti" in captured["content"]
+    assert "[[Atlas]]" in captured["content"]
+

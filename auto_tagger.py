@@ -91,6 +91,63 @@ def infer_tags(text: str, topic: str, max_tags: int = 4) -> list[str]:
     return tags
 
 
+def normalize_frontmatter_text(
+    raw: str,
+    note_path: Path | str,
+    vault_dir: Path | str,
+    date_str: str | None = None,
+    max_tags: int = 4,
+) -> tuple[str, list[str], list[str]]:
+    """Pure in-memory frontmatter normalizer returning ``(new_text, added_fields, tags)``.
+
+    Never overwrites fields the user already specified.
+    """
+    path = Path(note_path)
+    root = Path(vault_dir)
+    if path.suffix.lower() != ".md" or path.name in EXCLUDED_FILES:
+        return raw, [], []
+
+    inner, body = _split_frontmatter(raw)
+    topic = infer_topic(path, root)
+    target_date = date_str or (
+        datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d")
+        if path.exists()
+        else datetime.now().strftime("%Y-%m-%d")
+    )
+    suggested_tags = infer_tags(body, topic=topic, max_tags=max_tags)
+
+    added_fields: list[str] = []
+    if inner is None:
+        tags_str = ", ".join(suggested_tags)
+        new_fm = (
+            "---\n"
+            f'date: "{target_date}"\n'
+            f"tags: [{tags_str}]\n"
+            f"topic: {topic}\n"
+            "---\n\n"
+        )
+        new_text = new_fm + raw.lstrip("\n")
+        added_fields = ["date", "tags", "topic"]
+    else:
+        existing_keys = _present_keys(inner)
+        extra_lines: list[str] = []
+        if "date" not in existing_keys:
+            extra_lines.append(f'date: "{target_date}"')
+            added_fields.append("date")
+        if "tags" not in existing_keys and "tag" not in existing_keys:
+            extra_lines.append(f"tags: [{', '.join(suggested_tags)}]")
+            added_fields.append("tags")
+        if "topic" not in existing_keys:
+            extra_lines.append(f"topic: {topic}")
+            added_fields.append("topic")
+        if not extra_lines:
+            return raw, [], suggested_tags
+        updated_inner = inner.rstrip("\n") + "\n" + "\n".join(extra_lines) + "\n"
+        new_text = f"---\n{updated_inner}---\n{body}"
+
+    return new_text, added_fields, suggested_tags
+
+
 def normalize_note_frontmatter(
     note_path: Path | str,
     vault_dir: Path | str,
@@ -107,39 +164,10 @@ def normalize_note_frontmatter(
         return {"changed": False, "added_fields": [], "tags": []}
 
     raw = path.read_text(encoding="utf-8", errors="replace")
-    inner, body = _split_frontmatter(raw)
-    topic = infer_topic(path, root)
     mtime_date = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d")
-    suggested_tags = infer_tags(body, topic=topic, max_tags=max_tags)
-
-    added_fields: list[str] = []
-    if inner is None:
-        tags_str = ", ".join(suggested_tags)
-        new_fm = (
-            "---\n"
-            f'date: "{mtime_date}"\n'
-            f"tags: [{tags_str}]\n"
-            f"topic: {topic}\n"
-            "---\n\n"
-        )
-        new_text = new_fm + raw.lstrip("\n")
-        added_fields = ["date", "tags", "topic"]
-    else:
-        existing_keys = _present_keys(inner)
-        extra_lines: list[str] = []
-        if "date" not in existing_keys:
-            extra_lines.append(f'date: "{mtime_date}"')
-            added_fields.append("date")
-        if "tags" not in existing_keys and "tag" not in existing_keys:
-            extra_lines.append(f"tags: [{', '.join(suggested_tags)}]")
-            added_fields.append("tags")
-        if "topic" not in existing_keys:
-            extra_lines.append(f"topic: {topic}")
-            added_fields.append("topic")
-        if not extra_lines:
-            return {"changed": False, "added_fields": [], "tags": suggested_tags}
-        updated_inner = inner.rstrip("\n") + "\n" + "\n".join(extra_lines) + "\n"
-        new_text = f"---\n{updated_inner}---\n{body}"
+    new_text, added_fields, suggested_tags = normalize_frontmatter_text(
+        raw, path, root, date_str=mtime_date, max_tags=max_tags
+    )
 
     if write and new_text != raw:
         path.write_text(new_text, encoding="utf-8")

@@ -134,6 +134,10 @@ def run_resurfacer(
     thread_id: int | None = None,
 ) -> dict:
     """Build daily context, find old matching notes, and optionally send one Telegram flashback."""
+    try:
+        indexer.index_vault(vault_dir)
+    except Exception:
+        pass
     context_query = build_daily_context_query(vault_dir, calendar_events_text=calendar_events_text)
     flashbacks = find_flashback_notes(
         context_query,

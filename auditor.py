@@ -301,6 +301,10 @@ def run_vault_audit(
     thread_id: int | None = None,
 ) -> dict:
     """Run full audit, persist ``Audit-Digest.md``, and optionally notify Telegram."""
+    try:
+        indexer.index_vault(vault_dir)
+    except Exception:
+        pass
     orphans = find_orphan_notes(vault_dir)
     stale = find_stale_tasks(vault_dir, stale_days=stale_days, now_dt=now_dt)
     conflicts = contradictions or []
