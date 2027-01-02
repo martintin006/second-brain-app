@@ -1103,6 +1103,12 @@ def run_daytime_check_phase(
     if not dry_run:
         state["last_runs"]["daytime_check"] = now_dt.isoformat(timespec="seconds")
 
+    try:
+        import telemetry
+        telemetry.log_heartbeat_phase("daytime_check", changed=bool(changes), detail=",".join(changes))
+    except Exception:
+        pass
+
     logger.info(
         f"Daytime check completato | changes={changes} | task_enqueued={task_enqueued} | garmin_alerts={garmin_alerts_sent}"
     )
@@ -1228,6 +1234,23 @@ def run_heartbeat(
 
     if not dry_run:
         save_heartbeat_state(state, state_file)
+
+        # Auto-miglioramento adattivo (solo Qwen locale): ogni giorno per 1 mese, poi 1x/settimana
+        try:
+            import self_improver
+            due_si, _cadence = self_improver.should_run_self_improve(now_dt=now)
+            if due_si and only is None:
+                chat_si, thread_si = _notification_target_topic_151()
+                enqueue_system_task(
+                    title="Ciclo auto-miglioramento (Qwen)",
+                    instructions="Esegui un ciclo di auto-miglioramento prompt/codice/automazioni usando solo Qwen locale.",
+                    tool_groups="self_improve",
+                    notify_on_complete=False,
+                    dedupe_key=f"self_improve_{now.strftime('%Y-%m-%d')}",
+                )
+                logger.info(f"Ciclo auto-miglioramento accodato ({_cadence}) verso target {chat_si}:{thread_si}.")
+        except Exception as exc:
+            logger.debug(f"Auto-miglioramento scheduler saltato: {type(exc).__name__}")
 
     if not executed:
         logger.info("Nessuna finestra attiva o routine già eseguita: silenzio.")

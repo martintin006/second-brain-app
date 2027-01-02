@@ -181,6 +181,11 @@ def execute_autonomous_tool(tool_name: str, args: dict, turn_state: dict) -> str
         return res
     except Exception as e:
         logger.error(f"Errore tool '{tool_name}': {type(e).__name__}")
+        try:
+            import telemetry
+            telemetry.log_tool_error(tool_name, type(e).__name__, str(e))
+        except Exception:
+            pass
         return f"Errore durante {tool_name}: {e}"
 
 
@@ -235,9 +240,66 @@ def _distill_user_rule_task(task: dict) -> tuple[bool, str]:
         return False, f"Errore distillazione regola utente: {exc}"
 
 
+def _run_self_improve_task(task: dict) -> tuple[bool, str]:
+    """Run an autonomous Qwen-only self-improvement cycle in background."""
+    try:
+        import self_improver
+        if not is_llama_ready(timeout=2.5):
+            return False, "Qwen locale non pronto per il ciclo di auto-miglioramento."
+        res = self_improver.run_self_improve_cycle(
+            app_dir=APP_DIR,
+            repo_dir=REPO_DIR,
+            force=bool(task.get("title", "").endswith("(manual)")),
+            run_code_tests=True,
+            commit_git=True,
+            send_fn=send_message,
+            chat_id=WORKER_CHAT_ID,
+            thread_id=WORKER_THREAD_ID,
+        )
+        return True, res.get("report") or "SILENZIO"
+    except Exception as exc:
+        logger.warning(f"Errore ciclo self_improve: {type(exc).__name__}")
+        return False, f"Errore auto-miglioramento: {exc}"
+
+
+def _run_self_improve_feature_task(task: dict) -> tuple[bool, str]:
+    """Build and validate a user-approved feature proposal using only local Qwen."""
+    try:
+        import code_evolver
+        import feature_proposer
+        if not is_llama_ready(timeout=2.5):
+            return False, "Qwen locale non pronto per costruire la feature approvata."
+        pid = str(task.get("context_files") or "").strip()
+        proposal = next(
+            (p for p in feature_proposer.list_feature_proposals(status=None) if p.get("id") == pid),
+            None,
+        )
+        if not proposal:
+            return False, f"Proposta feature '{pid}' non trovata."
+        res = code_evolver.build_approved_feature(
+            proposal,
+            app_dir=APP_DIR,
+            run_tests=True,
+            commit_git=True,
+        )
+        if res.get("applied"):
+            feature_proposer.update_feature_status(pid, "implemented")
+            return True, f"Nuova feature implementata e testata: {proposal['title']} ({res.get('target_file')})."
+        feature_proposer.update_feature_status(pid, "failed_validation")
+        return False, f"Feature scartata (validazione fallita): {res.get('detail', res.get('reason'))}"
+    except Exception as exc:
+        logger.warning(f"Errore build feature approvata: {type(exc).__name__}")
+        return False, f"Errore implementazione feature: {exc}"
+
+
 def run_single_task(task: dict) -> tuple[bool, str]:
-    if (task.get("tool_groups") or "").strip().lower() == "user_rule":
+    tgroups = (task.get("tool_groups") or "").strip().lower()
+    if tgroups == "user_rule":
         return _distill_user_rule_task(task)
+    if tgroups == "self_improve":
+        return _run_self_improve_task(task)
+    if tgroups == "self_improve_feature":
+        return _run_self_improve_feature_task(task)
 
     system_prompt = build_worker_system_prompt()
     task_tools = select_tools_for_task(task)
@@ -365,6 +427,17 @@ def execute_and_notify_task(task: dict, send_fn=send_message) -> tuple[bool, boo
     try:
         ok, report = run_single_task(task)
         elapsed_min = (time.time() - t0) / 60.0
+        try:
+            import telemetry
+            telemetry.log_worker_task(
+                task.get("id", "?"),
+                task.get("title", ""),
+                ok=ok,
+                elapsed_sec=time.time() - t0,
+                error="" if ok else report[:200],
+            )
+        except Exception:
+            pass
         status = "done" if ok else "error"
         parent_id = task.get("parent_id")
         if parent_id:

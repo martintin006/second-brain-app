@@ -808,6 +808,45 @@ def handle_callback_query(cb: dict) -> None:
     if ":" not in data:
         return
     decision, action_id = data.split(":", 1)
+    if decision == "reject_feature":
+        import feature_proposer
+        updated = feature_proposer.update_feature_status(action_id, "rejected")
+        label = updated.get("title", action_id) if updated else action_id
+        tg_call("editMessageText", {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": f"Proposta feature saltata: {label}",
+            "link_preview_options": {"is_disabled": True},
+        })
+        return
+
+    if decision == "approve_feature":
+        import feature_proposer
+        updated = feature_proposer.update_feature_status(action_id, "approved")
+        if not updated:
+            tg_call("editMessageText", {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "text": "Proposta feature non trovata o già rimossa.",
+                "link_preview_options": {"is_disabled": True},
+            })
+            return
+        enqueue_system_task(
+            title=f"Implementa feature: {updated.get('title', action_id)}",
+            instructions=str(updated.get("plan") or ""),
+            context_files=action_id,
+            tool_groups="self_improve_feature",
+            notify_on_complete=True,
+            dedupe_key=f"feature_{action_id}",
+        )
+        tg_call("editMessageText", {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": f"Feature approvata e messa in coda per Qwen locale (con validazione py_compile + pytest): {updated.get('title')}",
+            "link_preview_options": {"is_disabled": True},
+        })
+        return
+
     action = PENDING_ACTIONS.pop(action_id, None)
 
     if not action or (time.time() - action["created_at"] > PENDING_TTL_SECONDS):
@@ -1023,6 +1062,13 @@ def main() -> None:
                         save_topic_name(chat_id, thread_id, new_name)
                     continue
 
+                if user_text.startswith("/"):
+                    try:
+                        import telemetry
+                        telemetry.log_user_command(user_text)
+                    except Exception:
+                        pass
+
                 if user_text.startswith("/stato"):
                     send_message(chat_id, format_status_report(), thread_id=thread_id)
                     continue
@@ -1209,6 +1255,32 @@ def main() -> None:
                     )
                     continue
 
+                if user_text.startswith("/evolve"):
+                    import feature_proposer
+                    import self_improver
+                    parts_ev = user_text.split(maxsplit=1)
+                    sub_ev = parts_ev[1].strip().lower() if len(parts_ev) > 1 else "status"
+                    if sub_ev == "now":
+                        ack = enqueue_system_task(
+                            title="Ciclo auto-miglioramento (manual)",
+                            instructions="Esegui subito un ciclo di auto-miglioramento prompt/codice/automazioni (solo Qwen locale).",
+                            tool_groups="self_improve",
+                            notify_on_complete=True,
+                        )
+                        send_message(chat_id, ack, thread_id=thread_id)
+                    elif sub_ev == "proposals":
+                        pending = feature_proposer.list_feature_proposals(status="pending")
+                        if not pending:
+                            send_message(chat_id, "Nessuna proposta di nuova feature in attesa.", thread_id=thread_id)
+                        else:
+                            lines = [f"PROPOSTE NUOVE FEATURE ({len(pending)}):"]
+                            for p in pending:
+                                lines.append(f"- [{p['id']}] {p['title']} ({p.get('target_file', '')})")
+                            send_message(chat_id, "\n".join(lines), thread_id=thread_id)
+                    else:
+                        send_message(chat_id, self_improver.format_status(), thread_id=thread_id)
+                    continue
+
                 if user_text.startswith("/coda"):
                     if "clear" in user_text.lower():
                         removed = clear_pending_tasks()
@@ -1255,6 +1327,11 @@ def main() -> None:
                         try:
                             from user_rules import is_corrective_message
                             if is_corrective_message(user_text):
+                                try:
+                                    import telemetry
+                                    telemetry.log_correction(user_text)
+                                except Exception:
+                                    pass
                                 dedupe_hash = hashlib.sha256(user_text.strip().lower().encode("utf-8")).hexdigest()[:12]
                                 enqueue_system_task(
                                     title="Aggiorna regola utente",
